@@ -4,7 +4,9 @@
 
 [English](README.md) | **简体中文**
 
-# Codex Usage — Windows 任务栏额度监控
+> 本仓库是 [upstream-ray/codex-usage-monitor](https://github.com/upstream-ray/codex-usage-monitor) 的 veredis 分支。本分支新增功能（Claude 桌面版只读登录、MCP 集成、外观设置等）的完整说明以[英文 README](README.md) 为准。
+
+# Codex Usage
 
 <img src=".github/codex-usage-icon.png" alt="Codex Usage 应用图标" width="72" height="72">
 
@@ -37,7 +39,11 @@ Codex Usage 是一款轻量的 Windows 原生任务栏额度监控小组件，�
 
 ### 1. 按用户安装（推荐）
 
-从[最新发布页](https://github.com/upstream-ray/codex-usage-monitor/releases/latest)下载 `install.ps1`，在 PowerShell 中运行（无需管理员权限）：
+通过 WSL 使用 Claude Code 也受支持。监控器可以从 Windows 或 WSL 环境读取 Claude Code 凭据。
+
+## 安装
+
+如需按用户安装，请从本分支的[最新版本](https://github.com/veredis/codex-usage-monitor/releases/latest)下载 `install.ps1`，然后运行：
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1

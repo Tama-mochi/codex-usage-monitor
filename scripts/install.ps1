@@ -3,8 +3,8 @@ param(
     [string]$SourcePath,
     [string]$ExpectedSha256,
     [string]$Version,
-    [switch]$Managed,
-    [switch]$NoLaunch
+    [switch]$NoLaunch,
+    [switch]$NoDesktopShortcut
 )
 
 Set-StrictMode -Version Latest
@@ -12,7 +12,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
 
-$Repository = 'upstream-ray/codex-usage-monitor'
+$Repository = 'veredis/codex-usage-monitor'
 $InstallDirectory = Join-Path $env:LOCALAPPDATA 'Programs\CodexUsage'
 $TargetPath = Join-Path $InstallDirectory 'codex-usage.exe'
 $InstalledUninstaller = Join-Path $InstallDirectory 'uninstall.ps1'
@@ -189,11 +189,11 @@ try {
         Set-ItemProperty -Path $UninstallKey -Name NoRepair -Type DWord -Value 1
 
         if ($StartupWasEnabled) {
-            Set-ItemProperty -Path $RunKey -Name 'CodexUsage' -Value $TargetPath
+            Set-ItemProperty -Path $RunKey -Name 'CodexUsage' -Value "`"$TargetPath`""
         }
 
         $Shell = New-Object -ComObject WScript.Shell
-        foreach ($LinkPath in @($ShortcutPath, $DesktopShortcutPath)) {
+        foreach ($LinkPath in $(if ($NoDesktopShortcut) { @($ShortcutPath) } else { @($ShortcutPath, $DesktopShortcutPath) })) {
             $ShortcutDirectory = Split-Path -Parent $LinkPath
             New-Item -ItemType Directory -Force -Path $ShortcutDirectory | Out-Null
             $Shortcut = $Shell.CreateShortcut($LinkPath)

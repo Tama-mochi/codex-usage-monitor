@@ -1,31 +1,27 @@
 use std::time::SystemTime;
 
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub struct UsageSection {
     pub percentage: f64,
     pub resets_at: Option<SystemTime>,
-    reported: bool,
+    /// Distinguishes a missing provider window from a real 0%-used window.
+    pub available: bool,
 }
 
-impl UsageSection {
-    pub fn reported(percentage: f64, resets_at: Option<SystemTime>) -> Self {
-        Self {
-            percentage,
-            resets_at,
-            reported: true,
-        }
-    }
-
-    pub fn has_reading(&self) -> bool {
-        self.reported && self.percentage.is_finite()
-    }
+#[derive(Clone, Debug, PartialEq)]
+pub enum CreditBalance {
+    Amount(f64),
+    Unlimited,
 }
 
 #[derive(Clone, Debug, Default)]
 pub struct UsageData {
     pub session: UsageSection,
     pub weekly: UsageSection,
-    pub antigravity_groups: Vec<String>,
+    pub credits: Option<CreditBalance>,
+    /// The provider's name for the quota group shown, when it reports several
+    /// (Antigravity: "Gemini Models"). Live data only; not persisted.
+    pub quota_group: Option<String>,
 }
 
 #[derive(Clone, Debug, Default)]

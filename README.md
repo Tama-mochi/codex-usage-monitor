@@ -1,221 +1,198 @@
-![Windows](https://img.shields.io/badge/platform-Windows%2010%20%7C%2011-0078D4)
-[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
-[![Latest Release](https://img.shields.io/github/v/release/upstream-ray/codex-usage-monitor)](https://github.com/upstream-ray/codex-usage-monitor/releases/latest)
+# Codex Usage Monitor
 
-**English** | [简体中文](README.zh-CN.md)
+A lightweight native Windows taskbar monitor for Codex usage limits.
 
-# Codex Usage — Windows Taskbar Quota Monitor
+<p align="center">
+  <img src=".github/codex-usage-icon.png" alt="Codex Usage Monitor icon" width="96">
+</p>
 
-<img src=".github/codex-usage-icon.png" alt="Codex Usage application icon" width="72" height="72">
+![Codex Usage Monitor preview](.github/animation.gif)
 
-Codex Usage is a lightweight native Windows taskbar widget that monitors **OpenAI Codex**, **Claude Code**, and **Google Antigravity** usage limits and reset times. Enable one service or display all three side by side directly on the Windows 10 or Windows 11 taskbar without opening a browser or desktop app.
+This repository is the `veredis` fork of [upstream-ray/codex-usage-monitor](https://github.com/upstream-ray/codex-usage-monitor). It keeps the original project's Windows taskbar monitor and adds the fork features described below.
 
-Built in Rust with native Win32 APIs (~1.2 MB single executable, no Electron or WebView2 runtime), it includes a Windows 11 Fluent settings window with light/dark themes, 12 interface languages, low-quota alerts, and an optional read-only local MCP server for AI agents.
+## Download
 
-![Codex Usage taskbar widget displaying Claude Code, OpenAI Codex, and Google Antigravity 5-hour and weekly quota bars with countdown timers on a dark Windows taskbar](.github/taskbar-preview.png)
+Download the latest fork release from [veredis/codex-usage-monitor](https://github.com/veredis/codex-usage-monitor/releases/latest).
 
-**[Download latest release](https://github.com/upstream-ray/codex-usage-monitor/releases/latest)** · **[Installation & policy](docs/installation.md)** · **[Appearance guide](docs/appearance-customization.md)** · **[Local MCP setup](docs/mcp.md)** · **[Troubleshooting](docs/troubleshooting.md)**
+The release is portable: download `codex-usage.exe` and run it directly.
 
----
-
-## Requirements & Account Support
-
-- **Operating system:** Windows 10 or Windows 11. Automatic refresh after network recovery requires Windows 10 version 2004 or later; earlier Windows 10 builds still refresh on schedule and after sleep wake.
-- **Account prerequisite:** At least one supported CLI or app installed and signed in locally.
-
-| Service | Default | Login Prerequisite | Local Credential Source | Quota Windows & Notes |
-| --- | --- | --- | --- | --- |
-| **Codex** | On | Codex CLI or Codex app signed in | `$CODEX_HOME/auth.json` or `~/.codex/auth.json` | 5-hour (`5h`) and weekly (`7d`) limits from the locally authenticated Codex account. |
-| **Claude Code** | Off | Claude Code CLI signed in (Windows or WSL) | `~/.claude/.credentials.json`, `$CLAUDE_CONFIG_DIR`, or installed WSL distro | Supports Pro, Max, Teams, Enterprise, and Console accounts (not the free Claude.ai plan, per Anthropic docs as of March 19, 2026). **Signing in to Claude Desktop alone does not provide Claude Code credentials.** |
-| **Google Antigravity** | Off | Google Antigravity signed in | Antigravity CLI `/usage` (falls back to Windows Credential Manager `gemini:antigravity`) | Shows 5-hour and weekly **Gemini Models** quotas by default; choose another reported group under **Settings → Usage → Antigravity quota group**. |
-
-Unreported windows display `--` and an empty bar rather than a false `100%`. Missing or expired credentials show `!` on the taskbar and a sign-in warning inside **Settings → Usage**.
-
----
-
-## Download, Install & First Launch
-
-### 1. Per-User Install (Recommended)
-
-Download `install.ps1` from the [latest release](https://github.com/upstream-ray/codex-usage-monitor/releases/latest), then run it in PowerShell (no administrator privileges required):
+To keep **Start with Windows** stable across updates, install it to `%LOCALAPPDATA%\Programs\CodexUsage`: download `install.ps1` from the same release and run
 
 ```powershell
 powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\install.ps1
 ```
 
-The installer verifies the release SHA-256 checksum, installs to `%LOCALAPPDATA%\Programs\CodexUsage\codex-usage.exe`, creates Start Menu and Desktop shortcuts, registers an entry in Windows **Installed apps**, and launches the app automatically. It does **not** add the install folder to `PATH`.
+It downloads the latest fork release, verifies its SHA-256 and installs it per user without elevation. `-Version <version>` installs a specific release, `-SourcePath <exe>` (with `-ExpectedSha256`) installs a local build, and `-NoLaunch` and `-NoDesktopShortcut` are optional. Upgrading keeps your settings. This fork is not on WinGet; the `Ray.CodexUsage` WinGet package is upstream's.
 
-### 2. Portable Run
+**Start with Windows** always registers that installed copy when it exists. The installed copy also repairs a registration left pointing at another `codex-usage.exe`, so a development or older build you launched by hand never takes over sign-in startup.
 
-Download `codex-usage.exe` from the same [release page](https://github.com/upstream-ray/codex-usage-monitor/releases/latest) and run it from any user-writable folder. Portable copies share the same `%APPDATA%\CodexUsage\settings.json` file and support in-app self-updates.
+## Features
 
-### 3. First Setup
+- Compact 5-hour and weekly Codex usage in the Windows taskbar.
+- Default (Mixed), Remaining or Used display modes.
+- Dynamic sizing that follows the displayed quota text without wasting space.
+- Local reset countdowns, including day-and-hour values such as `1d23h`.
+- Selectable remaining-quota alerts at 2%, 5%, 10%, 20%, and 30%; multiple thresholds can be enabled together.
+- A separate one-time 0% exhaustion alert for enabled quota windows.
+- Optional Credits display with Left or Right placement.
+- Credits or approximate USD display (`~$13.40`) using the raw balance for conversion.
+- Upstream's appearance:
+  - a provider mark beside each provider's bars (**Appearance > Show provider icons** hides them and reclaims their space)
+  - antialiased rounded bars, continuous or segmented, standard or slim
+  - standard or larger text
+  - high-contrast dark and light palettes with a solid backdrop for translucent taskbars
 
-1. Launch **Codex Usage** (automatically started after `install.ps1`, or via the Start Menu / Desktop shortcut).
-2. Right-click the taskbar widget or the single system tray icon and choose **Settings…**.
-3. Open **Settings → Usage** and enable **Codex**, **Claude Code**, and/or **Antigravity**. Every change takes effect and saves immediately.
-4. Open **Settings → General** to switch the settings theme (**Follow system**, **Light**, **Dark**), UI language (12 languages), or **Start with Windows**.
+  The widget also shrinks to fit shorter taskbars.
+- Default per-provider colors (Claude orange, Codex green, Antigravity blue), or your own: one color for every bar (custom or the Windows accent), or a color per provider, chosen with the native color picker. **Appearance > Colors > Default provider colors** restores the defaults.
+- Hover a quota value to see its exact local reset date and time, or what `--` (not reported) and `!--` (reset since the last refresh) mean. The popup and the right-click menu follow the widget's dark or light palette.
+- Fixed polling intervals from 30 seconds to 1 hour, plus optional Adaptive polling.
+- Optional compact 2x3 drag handle and persistent widget positioning.
+- Automatic, manual and dragged positions all stay left of the notification area (Show hidden icons, tray icons and clock); taskbar layout changes are always reconciled, even when they arrive in bursts.
+- Multi-monitor taskbar placement, notification-area integration, and Start with Windows support.
+- Optional Claude Code and Google Antigravity monitoring where their local applications and credentials are available.
+- Antigravity quota groups (Gemini Models, Claude and GPT models, Gemini 4 Argon), each with its own 5-hour and weekly windows. They are read from Antigravity's own local server while Antigravity is open. When Antigravity is closed, the monitor falls back to Google's quota service, which may report fewer groups. **Models > Antigravity quota** picks the group: **Auto** shows Gemini Models first. A chosen group that the current source does not report keeps its last value, marked `!`, and is never replaced by another group's value. The hover popup names the group shown.
 
-### Upgrade & Uninstall
+## Usage
 
-- **In-app updates:** Check and install updates from **Settings → Privacy & updates** (enabled by default; checks GitHub Releases and verifies SHA-256).
-- **Uninstall:** Remove **Codex Usage** in Windows **Settings → Apps → Installed apps**, or run:
+1. Download and run `codex-usage.exe`.
+2. Right-click the taskbar widget or notification-area icon to open Settings.
+3. Configure display, polling, alert, provider, Credits, and positioning options from the menus.
 
-```powershell
-powershell.exe -NoProfile -ExecutionPolicy Bypass -File "$env:LOCALAPPDATA\Programs\CodexUsage\uninstall.ps1"
+Important defaults and settings:
+
+- **Usage display:** **Default (Mixed)** shows Codex as Remaining (falling toward 0%, like Codex `/status` "% left") and Claude as Used (rising toward 100%, like Claude's "% used"); Antigravity shows Remaining. **Remaining** and **Used** apply one direction to every provider. New installations start with Default (Mixed); existing settings keep their saved choice, and settings saved before this option existed keep Remaining. The setting changes only text and bars. Alerts, Adaptive polling and MCP always use the underlying quota values.
+- **Update frequency:** Fixed choices are 30 seconds, 1 minute, 5 minutes, 15 minutes, and 1 hour. Adaptive uses 5 minutes above 30% remaining, 1 minute from above 10% through 30%, and 30 seconds at 10% or below. Claude usage requests are spaced at least 2 minutes apart at every setting (a current design decision, see below). Countdown movement is local and does not create extra provider requests.
+- **Quota alerts:** Off by default. Select any combination of 2%, 5%, 10%, 20%, and 30% remaining. Each selected threshold alerts once per genuine quota window; an enabled window can also send one separate alert at 0% remaining.
+- **Credits:** Credits visibility is **Always** by default, with **Always**, **When needed**, and **Off** options. **When needed** shows the auxiliary area when an included Codex quota reaches 0%. The area can be placed **Left** or **Right**, independently of visibility. Choose **Credits** or **USD** value format. Finite Credits use the precise underlying balance for USD estimates and display whole Credits rounded to the nearest whole credit; known zero, unlimited, and unknown data remain distinct.
+- **Appearance:** **Settings > Appearance** offers:
+  - two profiles: **Solid Dark** (a solid dark backdrop with slim bars and larger text, for translucent taskbars) and **Taskbar Blend** (the standard look, blending into the taskbar). Both keep your colors and provider-icon choice; the active one is ticked.
+  - contrast, bar style and thickness, text size, provider icons and colors
+
+  An explicitly chosen color always wins over a palette, and a color saved by an earlier version keeps applying to every bar.
+- **Taskbar placement:** **Show drag handle** is off by default. Reset Position computes a safe default without forgetting a manually saved position.
+- **MCP integration:** Enable **Enable MCP integration** to expose the local read-only usage tools described below.
+
+## Polling and cached data
+
+Each provider is polled on its own schedule and its own worker, so one provider's slow response, rate limit or outage never delays another provider or marks it stale. Failures back off per provider, never faster than the selected frequency, and a server `Retry-After` deadline is honored even by **Refresh**.
+
+Claude's usage endpoint is shared with every Claude Code session's status line and rate-limits aggressively, so the monitor currently spaces Claude requests at least 120 seconds apart, even at the 30-second or Adaptive settings. **Refresh** may bypass this spacing but not a server deadline. This is the Build 6 design decision and may be revised.
+
+After the computer resumes from sleep or hibernation, providers refresh about 10 seconds later. When internet access returns after an outage, failing or stale providers refresh at once. Both recovery refreshes skip backoff that built up while offline, but never Claude's request spacing, a server `Retry-After` deadline or a request already in flight.
+
+A window the provider does not report is shown as `--`, never as 0% used or 100% remaining, and it never triggers an alert.
+
+Provider results feed one normalized monitor cache. The taskbar UI and MCP server read that cache; MCP requests do not trigger another usage request. During transient failures, the last successful percentages remain visible with a leading `!` while reset countdowns continue from their known timestamps and freshness is reported honestly. When a countdown reaches zero, the last value stays for up to five minutes, marked `!` without a countdown, until the next refresh brings the new one; after that it shows `!--`. A value is marked stale only when its own provider failed or has not succeeded within twice its own interval.
+
+## Local MCP integration
+
+When enabled in Settings, the monitor hosts a loopback-only MCP server at:
+
+```text
+http://127.0.0.1:46827/mcp
 ```
 
-Normal uninstall preserves `%APPDATA%\CodexUsage\settings.json`. Append `-RemoveSettings` to delete saved preferences as well. See the [Installation model](docs/installation.md) for upgrades, managed installations, and device policies.
+It exposes two separate read-only tools:
 
----
+- `get_codex_usage`
+- `get_claude_usage`
 
-## Reading the Taskbar Widget
+The tools return the latest cached provider snapshot, including quota windows, freshness, polling metadata, and Credits where available. A tool call never starts a provider poll, authentication flow, model task, or credential operation.
 
-Each enabled service gets its own column with independent status and retry handling.
+For Codex, add the following to the Codex configuration if you want Codex to discover the server:
 
-- **Quota rows (`5h` / `7d`):** Represent the 5-hour session window and weekly window.
-- **Remaining vs. Used:** Under **Settings → Usage → Quota value**, choose **Remaining** (default for new installs) or **Used**. Percentages, bars, and tray tooltips update together across all services and languages.
-- **Reset time formats (consistent across all languages):**
-
-| Mode (**Settings → Appearance → Reset time display**) | 5-hour (same day) | 5-hour (next day) | Weekly |
-| --- | --- | --- | --- |
-| **Countdown** *(default)* | `4h` / `45m` / `30s` | `4h` | `6d` |
-| **Reset time** | `20:04` | `11/23 00:30` | `11/28` |
-
-- **Exact local reset time:** Hover over any service column on the taskbar to see the full local date and time (`YYYY-MM-DD HH:MM`, for example `5-hour reset · 2026-11-22 20:04`), last successful update, next scheduled refresh, and any error details.
-- **Common status indicators:**
-
-| Display | Meaning |
-| --- | --- |
-| `--` and empty bar | The service does not report this window, or it reset at least 5 minutes ago and the fresh reading is still pending. |
-| `*` after reading | The reading is stale (latest refresh failed or expired). If the window already reset, the old reset label is hidden until new data arrives. |
-| `<1%` | Positive remaining or used quota below 1%. |
-| `!`, `NET`, `429`, `5XX`, `ERR` | No data returned yet since startup: auth needed (`!`), network/TLS error (`NET`), rate limited (`429`), server error (`5XX`), or unexpected response (`ERR`). |
-
-- **Taskbar & tray controls:**
-  - **Drag** the left divider on the widget to reposition it on the taskbar, or drag it onto another monitor's taskbar.
-  - **Double-click** the quota area to refresh immediately.
-  - **Left-click** the tray icon to show or hide the taskbar widget; hover over it for a compact summary of all enabled services.
-  - **Right-click** the widget or tray icon for the 4-item quick menu (**Refresh**, **Settings…**, **Show taskbar widget**, **Exit**).
-  - Use **Settings → General → Pin to the left edge of the taskbar** and **Display** to control docking and multi-monitor persistence (temporarily falls back to the primary taskbar when a display disconnects, and restores automatically on reconnect).
-
----
-
-## Customizing Appearance & Reducing Taskbar Width
-
-Open **Settings → Appearance** to tune the widget with a live preview at the top:
-
-- **Bar style:** Continuous rounded, Segmented, Dots, or **Battery** (with **Percentage position** set to **Outside battery** or **Inside battery**).
-- **Bar thickness & text size:** Thin / Medium / Thick bars and `12 px` / `14 px` / `16 px` text (automatically steps down if the taskbar height is tight).
-- **Background & colors:** Follow system, High contrast dark, or High contrast light backdrop; **Brand colors**, **By remaining quota** (green / amber / red), or **Single color** (5 curated swatches).
-- **Quick looks:** One-click **Translucent dark** (high-contrast dark, thin continuous bars, `14 px` text) or **Restore defaults**.
-
-### Making a 3-Service Widget Narrower
-
-When monitoring Codex, Claude Code, and Antigravity at the same time, combine these settings to save taskbar space:
-
-1. Under **Settings → Appearance**, set **Bar style** to **Battery** and **Percentage position** to **Inside battery**.
-2. Turn off **Show quota period labels** (`5h` / `7d`) and/or **Show provider logos**.
-3. Keep **Reset time display** on **Countdown** (narrower than cross-day clock timestamps).
-4. Under **Settings → Usage**, optionally show only the 5-hour row or only the weekly row (at least one row always stays visible).
-
-![Compact three-service taskbar widget using battery bars with percentages inside each battery and hidden period labels](.github/taskbar-compact-battery.png)
-
-![Compact three-service taskbar widget showing local reset clock times such as 20:04 and 11/28](.github/taskbar-compact-clock.png)
-
-![Codex Usage Windows 11 Fluent Appearance settings page with live preview and customization controls](.github/settings-appearance.png)
-
-See the [Appearance customization guide](docs/appearance-customization.md) for all options and configuration fields.
-
----
-
-## Refresh, Alerts & Startup
-
-- **Independent polling & backoff:** Each service maintains its own schedule, error state, and exponential retry backoff. A slow or failing provider never blocks or overwrites another.
-- **Update frequency:** Choose `1 min`, `5 min`, `15 min` (default), or `1 hour` under **Settings → Usage**. **Refresh faster when quota is low** (every minute when remaining is 20% or less) is on by default (exhausted `0%` windows stay on the normal schedule until reset).
-- **Smart recovery:** Honors `429 Retry-After` headers, pauses auth retries when credentials are missing/expired until the credential file changes or you manually refresh, checks again shortly after a reset boundary, and refreshes automatically after sleep wake or network recovery.
-- **Alerts (Settings → Alerts):**
-  - **Low-quota alert:** Off by default; choose `10%`, `20%`, or `30%` remaining. Deduplicated once per service and reset window, even across app restarts.
-  - **Notify on reset:** Off by default; notifies after a fresh reading confirms that a previously observed window has reset.
-- **Start with Windows (Settings → General):** Launches automatically after signing in to Windows. If Windows has disabled the entry in **Startup apps**, Codex Usage detects the blocked state and displays an **Open Startup apps** button that jumps directly to Windows Startup settings so you can re-enable it.
-
-![Codex Usage dark mode General settings window with merged title bar, theme selector, language selector, and startup controls](.github/settings-dark.png)
-
-For taskbar error codes and recovery steps, see [Troubleshooting](docs/troubleshooting.md).
-
----
-
-## Privacy, Local MCP & Diagnostics
-
-### Privacy & Network Behavior
-
-Codex Usage is open source with no external backend and no telemetry.
-
-- **What it reads locally:** Only the local credential/usage sources listed in the [Requirements & Account Support](#requirements--account-support) table for the services you enable.
-- **Outbound network traffic:** Sends usage queries directly to the official endpoints of enabled providers (OpenAI ChatGPT Codex, Anthropic Claude, Google Cloud Code / Antigravity) and checks GitHub only when update checks are enabled. Outbound requests honor standard `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` environment variables.
-- **Passive monitoring (on by default):** Under **Settings → Privacy & updates**, passive monitoring queries usage endpoints only and pauses retries on auth failures instead of invoking CLI refreshes or model inference. Inference-based fallback (such as Claude Messages API rate-limit headers) and background CLI token refresh run only if you explicitly switch passive monitoring off.
-- **What it never does:** Never sends credentials to third-party servers, never uploads project files, never edits Codex `auth.json` directly, never writes Windows Credential Manager entries, and never reads Claude Desktop sessions.
-
-### Local MCP Server for AI Agents
-
-Under **Settings → Privacy & updates**, enable **Local MCP server** (off by default) to expose read-only quota tools over loopback (`http://127.0.0.1:46827/mcp`).
-
-- Currently exposes `get_codex_usage` and `get_claude_usage` (Codex and Claude Code; Antigravity is not exposed via MCP).
-- Reads directly from the widget's in-memory snapshot — tool calls make zero API requests and consume zero model quota.
-- See the [Local MCP guide](docs/mcp.md) for Claude Code / Codex CLI setup, custom ports, JSON schema, and security boundaries.
-
-### Diagnostics & Settings Path
-
-Settings are stored in `%APPDATA%\CodexUsage\settings.json`. To write a diagnostic log to `%TEMP%\codex-usage.log` (version, install channel, failure categories, retry timing — never tokens or credentials):
-
-```powershell
-# Per-user installation
-& "$env:LOCALAPPDATA\Programs\CodexUsage\codex-usage.exe" --diagnose
-
-# Portable copy (from the folder containing codex-usage.exe)
-.\codex-usage.exe --diagnose
+```toml
+[mcp_servers.codex_usage_monitor]
+url = "http://127.0.0.1:46827/mcp"
+enabled = true
 ```
 
----
+For Claude Code, register it once at user scope (the monitor never edits client configuration itself):
 
-## Frequently Asked Questions
+```powershell
+claude mcp add --transport http --scope user codex_usage_monitor http://127.0.0.1:46827/mcp
+```
 
-### Can the Windows taskbar show Codex, Claude Code, and Google Antigravity quotas at the same time?
+Start a new Claude Code session afterwards. In the Claude desktop app's Code tab, `/mcp` opens the account Connectors screen, which does not list user-config servers; the tools are still available to new sessions.
 
-Yes. Open **Settings → Usage** and enable any combination of **Codex**, **Claude Code**, and **Antigravity**. Each service displays in its own column with independent polling, error handling, and color coding.
+Each result includes `data_source`: `live` (this monitor's request), `claude_code_cache` (Claude Code's own cached reading), `restored_snapshot` (the last values saved before a restart, always reported `stale` until refreshed) or `null` when nothing is known. A window whose reset has passed since its values were observed is reported as `null` rather than as its old percentage.
 
-### If I am only signed in to Claude Desktop, can Codex Usage read my Claude Code quota?
+For an agent using the tools, query usage at meaningful milestones rather than continuously. Check before starting another large work phase, and if a quota is low, finish or preserve the current coherent unit instead of blindly starting a large new phase.
 
-No. Claude Desktop and Claude Code CLI use separate local sessions, and Codex Usage does not read Claude Desktop authentication data. Install and sign in to **Claude Code CLI** (on Windows or inside WSL), then enable **Claude Code** in **Settings → Usage**.
+## Claude support and authentication
 
-### How do I see the exact local reset time for 5-hour and weekly quotas?
+Claude usage comes from the same read-only usage endpoint Claude Code uses. Each Claude tick uses the first of these that works, without ever refreshing, rotating or writing a credential:
 
-Hover over a service column on the taskbar to see the full local date and time (`YYYY-MM-DD HH:MM`) for both the 5-hour and weekly windows. To show clock times directly on the taskbar instead of countdowns (`4h`, `6d`), set **Settings → Appearance → Reset time display** to **Reset time** (`20:04`, `11/23 00:30`, `11/28`).
+1. **Claude Code's own cached reading** (`cachedUsageUtilization` in `~/.claude.json`) when the CLI fetched it within the last two minutes and it belongs to the CLI's signed-in account. No request is made.
+2. **The Claude Code CLI sign-in** (`~/.claude/.credentials.json`).
+3. **The Claude desktop app's own sign-in**, read-only, when the CLI sign-in is expired, missing or rejected. Claude Desktop keeps this sign-in fresh while you use it (including its Code tab), whereas the CLI file only renews when the CLI itself runs. Only an entry for the CLI's signed-in account is used, decrypted with the current Windows user's DPAPI key; the token is held in memory for the request and never logged or saved. This fallback is **off unless you turn it on**. **Settings > Use Claude Desktop sign-in (read-only)** explains what it reads and sends, and asks before enabling it. The same menu item turns it off again; it is saved as `use_claude_desktop_sign_in` in `settings.json`.
 
-### How can I make the taskbar widget narrower when all three services are enabled?
+If no sign-in is usable, the monitor keeps the last values marked stale (`!`) and waits; as soon as Claude Code or Claude Desktop refreshes its own sign-in, the next tick resumes without restarting the widget. A rejected token is never resent until it changes. The monitor never runs a model request, `claude -p`, or an OAuth refresh to force renewal. Unattended renewal of the CLI sign-in is not automated; see `docs/troubleshooting.md`.
 
-Set **Settings → Appearance → Bar style** to **Battery** and **Percentage position** to **Inside battery**, then turn off **Show quota period labels** (and optionally **Show provider logos**). Keeping **Reset time display** on **Countdown** or hiding one of the two quota rows under **Settings → Usage** reduces width even further.
+The last successful values of each provider are saved to `%APPDATA%\CodexUsage\quota-*.json` (percentages, reset and update times and an opaque account fingerprint only) and restored at startup, shown stale until the first successful refresh. A snapshot from another account, a corrupt file, or one older than eight days is ignored.
 
-### Why didn't Codex Usage launch after signing in even though Start with Windows was enabled?
+## Codex authentication
 
-Windows may have disabled the entry in **Settings → Apps → Startup**. Open **Codex Usage → Settings → General**: if Windows is blocking startup, the **Start with Windows** row displays a warning and an **Open Startup apps** button to jump straight to Windows Startup settings and re-enable it.
+Normal Codex usage polling is passive and reads quota data from the Codex usage endpoint. Authentication recovery uses credential watching and the official model-free Codex app-server account refresh. Automatic model-consuming recovery (`codex exec`) is disabled.
 
-### Does monitoring quotas or enabling the local MCP server consume model quota or upload credentials?
+## Logging
 
-No. By default, **Passive monitoring** is on, so Codex Usage only queries usage endpoints and never sends model prompts. Local MCP calls read the widget's cached in-memory snapshot on `127.0.0.1` without making network requests. Credentials stay on your machine and are sent only to the official provider endpoints over TLS (or your configured proxy).
+Operational logging is enabled during normal launches and is stored at:
 
----
+```text
+%LOCALAPPDATA%\CodexUsage\logs\codex-usage.log
+```
 
-## Building from Source & License
+Logs are bounded and rotated for unattended use. They record useful startup, polling, recovery, and MCP diagnostics without intentionally recording access tokens, refresh tokens, authentication-file contents, prompts, or unrelated private data. Use **Open log file** in the menu to open the active log or its containing folder.
 
-Requires Rust (2021 edition) on Windows:
+## Updates
+
+The portable updater checks releases from [veredis/codex-usage-monitor](https://github.com/veredis/codex-usage-monitor), downloads the single `codex-usage.exe` asset, and requires the matching `codex-usage.exe.sha256` asset before replacing the local executable. Updates are verified with SHA-256 before installation.
+
+## Requirements
+
+- Windows 10 or Windows 11.
+- Codex CLI or the Codex app installed and signed in for Codex monitoring.
+- An internet connection for provider usage requests.
+
+Claude Code and Google Antigravity monitoring are optional and require their respective local applications and supported credentials.
+
+## Build from source
+
+Install Rust with the MSVC toolchain, then run:
 
 ```powershell
 cargo build --release
 ```
 
-The compiled single-file executable is written to `target\release\codex-usage.exe`.
+The executable is written to:
 
-- **License:** MIT License ([LICENSE](LICENSE)).
-- **Icons:** Provider marks from [Lobe Icons](https://github.com/lobehub/lobe-icons) under the MIT License (see [src/icons/providers](src/icons/providers)). Brand names and marks belong to their respective owners.
-- **Upstream acknowledgment:** Codex Usage is a maintained derivative of [CodeZeno/Claude-Code-Usage-Monitor](https://github.com/CodeZeno/Claude-Code-Usage-Monitor) by Craig Constable and contributors. Changes in this repository are not affiliated with or endorsed by the upstream maintainers, OpenAI, Anthropic, or Google.
+```text
+target\release\codex-usage.exe
+```
+
+## Settings and data
+
+Preferences are stored in:
+
+```text
+%APPDATA%\CodexUsage\settings.json
+```
+
+The settings file includes display modes, bar color, polling, alerts, provider selection, Credits visibility and placement, language, widget position, startup behavior, and the MCP preference. Older settings files remain compatible; missing newer fields use safe defaults.
+
+## Privacy
+
+The monitor reads local authentication data for enabled providers and requests usage information directly from their services. It has no separate telemetry, analytics service, or application backend, and it does not upload project files. While Antigravity is open, the monitor reads the temporary local key from the command line of Antigravity's bundled language server. It sends that key only to that process on `127.0.0.1` to read the quota summary. The key is never logged or stored. The optional MCP server is local, loopback-only, read-only usage telemetry.
+
+## Upstream, attribution, and license
+
+This is a modified fork of [upstream-ray/codex-usage-monitor](https://github.com/upstream-ray/codex-usage-monitor), which carries forward work from [CodeZeno/Claude-Code-Usage-Monitor](https://github.com/CodeZeno/Claude-Code-Usage-Monitor). Original attribution and copyright notices are preserved. Fork changes adapt several upstream community pull requests, credited in the source: #8 by feizaodemon (independent polling, retry deadlines, recovery), #16 by benb-atlantis (rounded bars, popup placement, timer rounding), #25 by diogomrpr, #27 by ddddyyyy and #30 by SoKeiKei (taskbar layout, snapshots, display choice). Provider marks come from [Lobe Icons](https://github.com/lobehub/lobe-icons) (MIT, see `src/icons/providers/LICENSE`).
+
+This fork is not an official upstream release. The upstream maintainers do not maintain or endorse this fork unless they explicitly state otherwise.
+
+Released under the [MIT License](LICENSE).
+
+## Current version
+
+The current fork release is `1.10.0-veredis.2`. Fork versions keep upstream's version number with a `-veredis.N` suffix, and the in-app updater and `install.ps1` only ever use this fork's releases. Local development candidates may add an informational "(Build N)" to the displayed version; it never affects update ordering.

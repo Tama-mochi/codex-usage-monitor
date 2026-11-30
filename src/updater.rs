@@ -19,27 +19,10 @@ const CHECKSUM_ASSET_NAME: &str = "codex-usage.exe.sha256";
 const HELPER_EXE_NAME: &str = "updater-helper.exe";
 const DOWNLOAD_EXE_NAME: &str = "update-download.exe";
 const CREATE_NO_WINDOW: u32 = 0x08000000;
-const CREATE_NEW_CONSOLE: u32 = 0x00000010;
-// Keep this aligned with the package identifier used in winget-pkgs.
-const WINGET_PACKAGE_ID: &str = "Ray.CodexUsage";
-const UPDATES_DISABLED: &str = "Updates are disabled in Privacy settings. Use your organization's approved installation process.";
-
-fn require_updates_enabled() -> Result<(), String> {
-    require_update_permission(crate::privacy::updates_enabled())
-}
-
-fn require_update_permission(enabled: bool) -> Result<(), String> {
-    if enabled {
-        Ok(())
-    } else {
-        Err(UPDATES_DISABLED.to_string())
-    }
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InstallChannel {
     Portable,
-    Winget,
 }
 
 #[derive(Clone, Debug)]
@@ -105,10 +88,9 @@ pub fn handle_cli_mode(args: &[String]) -> Option<i32> {
 }
 
 pub fn current_install_channel() -> InstallChannel {
-    match std::env::current_exe() {
-        Ok(path) if is_winget_install_path(&path) => InstallChannel::Winget,
-        _ => InstallChannel::Portable,
-    }
+    // This fork has no corresponding WinGet package. Always use the portable
+    // updater so an upstream package can never replace the fork.
+    InstallChannel::Portable
 }
 
 pub fn check_for_updates() -> Result<UpdateCheckResult, String> {
@@ -124,32 +106,6 @@ fn check_for_updates_with(
         Some(release) => Ok(UpdateCheckResult::Available(release)),
         None => Ok(UpdateCheckResult::UpToDate),
     }
-}
-
-pub fn begin_winget_update() -> Result<(), String> {
-    require_updates_enabled()?;
-    let current_exe =
-        std::env::current_exe().map_err(|e| format!("Unable to locate current executable: {e}"))?;
-    let current_dir = current_exe
-        .parent()
-        .ok_or_else(|| "Unable to determine the app directory for restart.".to_string())?;
-    let command = winget_upgrade_command(
-        std::process::id(),
-        &current_exe.to_string_lossy(),
-        &current_dir.to_string_lossy(),
-    );
-
-    require_updates_enabled()?;
-    Command::new("powershell.exe")
-        .arg("-NoLogo")
-        .arg("-NoProfile")
-        .arg("-Command")
-        .arg(&command)
-        .creation_flags(CREATE_NEW_CONSOLE)
-        .spawn()
-        .map_err(|e| format!("Unable to launch WinGet update command: {e}"))?;
-
-    Ok(())
 }
 
 pub fn begin_self_update(release: &ReleaseDescriptor) -> Result<(), String> {
@@ -503,45 +459,6 @@ fn updates_dir() -> Result<PathBuf, String> {
         .ok_or_else(|| "Unable to resolve a writable local updates directory.".to_string())
 }
 
-fn winget_upgrade_command(pid: u32, target: &str, working_dir: &str) -> String {
-    let target = powershell_single_quoted(target);
-    let working_dir = powershell_single_quoted(working_dir);
-    let package_id = WINGET_PACKAGE_ID;
-
-    format!(
-        concat!(
-            "$ErrorActionPreference = 'Stop'; ",
-            "$pidToWait = {pid}; ",
-            "$target = '{target}'; ",
-            "$workingDir = '{working_dir}'; ",
-            "try {{ Wait-Process -Id $pidToWait -Timeout 30 -ErrorAction Stop }} ",
-            "catch {{ if (Get-Process -Id $pidToWait -ErrorAction SilentlyContinue) {{ throw }} }}; ",
-            "$policyCheck = Start-Process -FilePath $target -ArgumentList '--check-update-policy' ",
-            "-WorkingDirectory $workingDir -WindowStyle Hidden -Wait -PassThru; ",
-            "if ($policyCheck.ExitCode -ne 0) {{ throw 'Updates are disabled or policy could not be read.' }}; ",
-            "winget upgrade --id {package_id} --exact; ",
-            "$exitCode = $LASTEXITCODE; ",
-            "if ($exitCode -eq 0) {{ ",
-            "Start-Sleep -Seconds 2; ",
-            "Start-Process -FilePath $target -WorkingDirectory $workingDir; ",
-            "exit 0 ",
-            "}}; ",
-            "Write-Host ''; ",
-            "Write-Host 'WinGet update failed with exit code' $exitCode; ",
-            "Read-Host 'Press Enter to close'; ",
-            "exit $exitCode"
-        ),
-        pid = pid,
-        target = target,
-        working_dir = working_dir,
-        package_id = package_id,
-    )
-}
-
-fn powershell_single_quoted(value: &str) -> String {
-    value.replace('\'', "''")
-}
-
 fn backup_path_for(target: &Path) -> PathBuf {
     let file_name = target
         .file_name()
@@ -587,72 +504,15 @@ fn user_agent() -> &'static str {
     concat!(env!("CARGO_PKG_NAME"), "/", env!("CARGO_PKG_VERSION"))
 }
 
-fn is_winget_install_path(path: &Path) -> bool {
-    let normalized_path = normalize_path(path);
-    winget_install_roots()
-        .into_iter()
-        .map(|root| normalize_path(&root))
-        .any(|root| normalized_path.starts_with(&root))
-}
-
-fn winget_install_roots() -> Vec<PathBuf> {
-    let mut roots = Vec::new();
-
-    if let Ok(local_app_data) = std::env::var("LOCALAPPDATA") {
-        roots.push(
-            PathBuf::from(local_app_data)
-                .join("Microsoft")
-                .join("WinGet")
-                .join("Packages"),
-        );
-    }
-
-    if let Ok(program_files) = std::env::var("ProgramFiles") {
-        roots.push(PathBuf::from(program_files).join("WinGet").join("Packages"));
-    } else {
-        roots.push(PathBuf::from(r"C:\Program Files\WinGet\Packages"));
-    }
-
-    if let Ok(program_files_x86) = std::env::var("ProgramFiles(x86)") {
-        roots.push(
-            PathBuf::from(program_files_x86)
-                .join("WinGet")
-                .join("Packages"),
-        );
-    } else {
-        roots.push(PathBuf::from(r"C:\Program Files (x86)\WinGet\Packages"));
-    }
-
-    roots
-}
-
-fn normalize_path(path: &Path) -> String {
-    let normalized = path
-        .to_string_lossy()
-        .replace('/', "\\")
-        .trim_end_matches('\\')
-        .to_ascii_lowercase();
-
-    normalized
-        .strip_prefix("\\\\?\\unc\\")
-        .map(|rest| format!("\\\\{rest}"))
-        .or_else(|| normalized.strip_prefix("\\\\?\\").map(str::to_owned))
-        .unwrap_or(normalized)
-}
-
 fn is_version_newer(candidate: &str, current: &str) -> bool {
-    parse_version(candidate) > parse_version(current)
+    match (parse_version(candidate), parse_version(current)) {
+        (Some(candidate), Some(current)) => candidate > current,
+        _ => false,
+    }
 }
 
-fn parse_version(version: &str) -> (u32, u32, u32) {
-    let core = version.split('-').next().unwrap_or(version);
-    let mut parts = core.split('.').map(|part| part.parse::<u32>().unwrap_or(0));
-
-    (
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-        parts.next().unwrap_or(0),
-    )
+fn parse_version(version: &str) -> Option<semver::Version> {
+    semver::Version::parse(version.trim().trim_start_matches(['v', 'V'])).ok()
 }
 
 fn show_error_message(title: &str, message: &str) {
@@ -700,80 +560,32 @@ mod tests {
     }
 
     #[test]
-    fn disabled_updates_do_not_invoke_release_http_client() {
-        let requests = Cell::new(0);
-        let result = check_for_updates_with(false, || {
-            requests.set(requests.get() + 1);
-            Ok(None)
-        });
-        assert_eq!(result.unwrap_err(), UPDATES_DISABLED);
-        assert_eq!(requests.get(), 0);
+    fn compares_full_fork_semver_and_v_prefixed_tags() {
+        assert!(is_version_newer("v1.9.1-veredis.7", "1.9.1-veredis.6"));
+        assert!(!is_version_newer("1.9.1-veredis.6", "v1.9.1-veredis.6"));
+        assert!(!is_version_newer("1.9.1-veredis.5", "1.9.1-veredis.6"));
+        assert!(is_version_newer("1.10.0-veredis.1", "1.9.1-veredis.6"));
+        // This release over the last published one, and the next fork release over it.
+        assert!(is_version_newer("v1.10.0-veredis.1", "1.9.1-veredis.7"));
+        assert!(is_version_newer("1.10.0-veredis.2", "1.10.0-veredis.1"));
+        assert!(!is_version_newer("1.9.1-veredis.7", "1.10.0-veredis.1"));
+        // v1.10.0-veredis.2 over v1.10.0-veredis.1, never the reverse, and the
+        // ".2" release must not sort below ".10" lexically or the other way.
+        assert!(is_version_newer("v1.10.0-veredis.2", "1.10.0-veredis.1"));
+        assert!(!is_version_newer("1.10.0-veredis.1", "1.10.0-veredis.2"));
+        assert!(!is_version_newer("v1.10.0-veredis.2", "1.10.0-veredis.2"));
+        assert!(is_version_newer("1.10.0-veredis.10", "1.10.0-veredis.2"));
+        assert!(!is_version_newer("v0.8.2-veredis.5", "1.9.1-veredis.6"));
     }
 
     #[test]
-    fn enabled_update_check_invokes_client_once() {
-        let requests = Cell::new(0);
-        let result = check_for_updates_with(true, || {
-            requests.set(requests.get() + 1);
-            Ok(None)
-        });
-        assert!(matches!(result, Ok(UpdateCheckResult::UpToDate)));
-        assert_eq!(requests.get(), 1);
+    fn resolves_updates_from_this_fork_repository_metadata() {
+        assert_eq!(github_repo().unwrap(), ("veredis", "codex-usage-monitor"));
     }
 
     #[test]
-    fn disabled_staged_update_leaves_binaries_untouched() {
-        let directory = test_directory("disabled-apply");
-        std::fs::create_dir_all(&directory).unwrap();
-        let target = directory.join("codex-usage.exe");
-        let source = directory.join("download.exe");
-        std::fs::write(&target, b"approved-version").unwrap();
-        std::fs::write(&source, b"staged-update").unwrap();
-
-        let error =
-            apply_update_with_policy(target.clone(), source.clone(), 0, || false).unwrap_err();
-
-        assert_eq!(error, UPDATES_DISABLED);
-        assert_eq!(std::fs::read(&target).unwrap(), b"approved-version");
-        assert_eq!(std::fs::read(&source).unwrap(), b"staged-update");
-        assert!(!backup_path_for(&target).exists());
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn disabling_updates_during_apply_restores_approved_binary() {
-        let directory = test_directory("disable-during-apply");
-        std::fs::create_dir_all(&directory).unwrap();
-        let target = directory.join("codex-usage.exe");
-        let source = directory.join("download.exe");
-        std::fs::write(&target, b"approved-version").unwrap();
-        std::fs::write(&source, b"staged-update").unwrap();
-        let policy_reads = Cell::new(0);
-
-        let error = apply_update_with_policy(target.clone(), source.clone(), 0, || {
-            policy_reads.set(policy_reads.get() + 1);
-            policy_reads.get() < 3
-        })
-        .unwrap_err();
-
-        assert_eq!(error, UPDATES_DISABLED);
-        assert_eq!(policy_reads.get(), 3);
-        assert_eq!(std::fs::read(&target).unwrap(), b"approved-version");
-        assert_eq!(std::fs::read(&source).unwrap(), b"staged-update");
-        assert!(!backup_path_for(&target).exists());
-        std::fs::remove_dir_all(directory).unwrap();
-    }
-
-    #[test]
-    fn winget_child_rechecks_policy_after_parent_exits_before_upgrade() {
-        let command = winget_upgrade_command(42, r"C:\O'Brien\codex-usage.exe", r"C:\O'Brien");
-        let wait = command.find("Wait-Process").unwrap();
-        let check = command.find("--check-update-policy").unwrap();
-        let denied = command.find("$policyCheck.ExitCode -ne 0").unwrap();
-        let upgrade = command.find("winget upgrade").unwrap();
-        assert!(wait < check && check < denied && denied < upgrade);
-        assert!(command.contains("-Wait -PassThru"));
-        assert!(command.contains(r"C:\O''Brien\codex-usage.exe"));
+    fn fork_updates_are_always_portable() {
+        assert_eq!(current_install_channel(), InstallChannel::Portable);
     }
 
     #[test]
