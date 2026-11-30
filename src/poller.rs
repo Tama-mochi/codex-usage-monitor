@@ -2,10 +2,8 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
-use std::io::{BufRead, BufReader, Write};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
-use std::sync::mpsc;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -81,21 +79,37 @@ pub struct ProviderPoll {
     /// When the returned data was observed, if not "now" (a local cache).
     pub observed_at: Option<SystemTime>,
     pub source: DataSource,
-    /// On failure: an account-matched official reading from Claude Code's
-    /// local cache, for display as stale data when newer than ours.
+    /// On failure: an official local reading (statusLine, Claude Code cache,
+    /// Codex session log), for display as stale data when newer than ours.
     pub stale_fallback: Option<(UsageData, SystemTime)>,
+    /// Where `stale_fallback` came from.
+    pub fallback_source: DataSource,
 }
 
 /// Where a provider's displayed values came from.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DataSource {
-    /// This monitor's own request.
+    /// This monitor's own direct request (opt-in direct-credential routes).
     #[default]
     Live,
     /// Claude Code's own cached `/api/oauth/usage` reading (`~/.claude.json`).
     ClaudeCodeCache,
     /// This monitor's persisted snapshot, restored at startup.
     Restored,
+    /// An official statusLine payload (Claude Code or Antigravity CLI).
+    StatusLine,
+    /// The official Claude Code CLI's control protocol (`get_usage`).
+    ClaudeCli,
+    /// The Claude Desktop app's sign-in (opt-in).
+    ClaudeDesktop,
+    /// The official Codex app-server (`account/rateLimits/read`).
+    CodexAppServer,
+    /// Codex's own session log (`token_count` rate-limit snapshots).
+    CodexSessionLog,
+    /// The Antigravity CLI's `/usage` (opt-in).
+    AntigravityCli,
+    /// Antigravity's local language server (opt-in).
+    AntigravityLanguageServer,
 }
 
 impl DataSource {
@@ -104,6 +118,13 @@ impl DataSource {
             Self::Live => "live",
             Self::ClaudeCodeCache => "claude_code_cache",
             Self::Restored => "restored_snapshot",
+            Self::StatusLine => "statusline",
+            Self::ClaudeCli => "claude_cli",
+            Self::ClaudeDesktop => "claude_desktop",
+            Self::CodexAppServer => "codex_app_server",
+            Self::CodexSessionLog => "codex_session_log",
+            Self::AntigravityCli => "antigravity_cli",
+            Self::AntigravityLanguageServer => "antigravity_language_server",
         }
     }
 }
@@ -148,6 +169,10 @@ struct ClaudeObservation {
     observed_at: Option<SystemTime>,
     source: DataSource,
     fallback: Option<(UsageData, SystemTime)>,
+    fallback_source: DataSource,
+    /// An official tool may rotate the token during this request; only an
+    /// account change (not a token change) invalidates the result.
+    token_rotation_expected: bool,
     /// Account used when it is not the CLI's (Desktop sign-in, no CLI account).
     account_override: Option<String>,
 }
@@ -212,7 +237,7 @@ struct CodexRateLimitDetails {
 #[derive(Deserialize)]
 struct CodexRateLimitWindow {
     used_percent: f64,
-    reset_at: i64,
+    reset_at: Option<i64>,
     limit_window_seconds: Option<u64>,
 }
 
@@ -333,6 +358,13 @@ pub fn poll_provider(id: usize) -> ProviderPoll {
         .as_deref()
         .map(|uuid| account_digest("claude", uuid))
         .or_else(|| after.1.clone());
+    let (before, after) = if observation.token_rotation_expected {
+        // Compare the account only: the official tool may have renewed the
+        // token while answering, which is the point of using it.
+        ((None, before.1), (None, after.1))
+    } else {
+        (before, after)
+    };
     let mut poll = finish_provider_poll(id, result, before, after, retry_after_ms);
     poll.scope = account;
     if poll.data.is_some() {
@@ -340,6 +372,7 @@ pub fn poll_provider(id: usize) -> ProviderPoll {
         poll.source = observation.source;
     } else {
         poll.stale_fallback = observation.fallback;
+        poll.fallback_source = observation.fallback_source;
     }
     diagnose::log(format!(
         "provider request completed provider={} elapsed_ms={} error={:?} retry_after_ms={:?}",
@@ -782,6 +815,74 @@ pub fn probe_claude_sign_in(request: ProbeRequest) -> String {
     lines.join("\n") + "\n"
 }
 
+/// `--probe-routes`: one poll per provider with the saved route policy.
+/// Output holds sources, ages, percentages and error categories only.
+pub fn probe_routes() -> String {
+    let policy = std::env::var_os("APPDATA")
+        .map(|appdata| {
+            PathBuf::from(appdata)
+                .join("CodexUsage")
+                .join("settings.json")
+        })
+        .and_then(|path| std::fs::read(path).ok())
+        .and_then(|bytes| serde_json::from_slice::<serde_json::Value>(&bytes).ok())
+        .and_then(|settings| {
+            serde_json::from_value::<crate::route_policy::RoutePolicy>(
+                settings.get("route_policy")?.clone(),
+            )
+            .ok()
+        })
+        .unwrap_or_default();
+    crate::route_policy::set_policy(policy);
+    let now = SystemTime::now();
+    let mut lines = Vec::new();
+    for id in 0..3 {
+        let poll = poll_provider(id);
+        let pct = |s: &UsageSection| {
+            if s.available {
+                format!("{:.0}%", s.percentage)
+            } else {
+                "-".to_string()
+            }
+        };
+        let (source, at, data) = match (&poll.data, &poll.stale_fallback) {
+            (Some(data), _) => (poll.source, poll.observed_at.unwrap_or(now), Some(data)),
+            (None, Some((data, at))) => (poll.fallback_source, *at, Some(data)),
+            (None, None) => (poll.source, now, None),
+        };
+        crate::route_policy::record_provider_view(
+            id,
+            if data.is_some() {
+                source.name()
+            } else {
+                "none"
+            },
+            data.map(|_| at),
+            poll.error,
+        );
+        lines.push(format!(
+            "{} result={} source={} age_s={} session_used={} weekly_used={}",
+            provider_name(id),
+            poll.error.map(PollError::category).unwrap_or("ok"),
+            if data.is_some() {
+                source.name()
+            } else {
+                "none"
+            },
+            now.duration_since(at).unwrap_or_default().as_secs(),
+            data.map(|d| pct(&d.session)).unwrap_or_else(|| "-".into()),
+            data.map(|d| pct(&d.weekly)).unwrap_or_else(|| "-".into()),
+        ));
+    }
+    lines.push(String::new());
+    lines.push(crate::route_policy::status_text([true; 3]));
+    lines.join(
+        "
+",
+    ) + "
+"
+}
+
 thread_local! {
     static CLAUDE_OBSERVATION: std::cell::RefCell<ClaudeObservation> =
         std::cell::RefCell::new(ClaudeObservation::default());
@@ -802,17 +903,205 @@ fn log_claude_state_change(slot: usize, message: String) {
     }
 }
 
-/// One Claude usage observation, strictly model-free and without touching
-/// any credential store:
-/// 1. Claude Code's own cached reading, when younger than Claude's request
-///    spacing (no request at all).
-/// 2. The Claude Code CLI sign-in (`~/.claude/.credentials.json`).
-/// 3. When the CLI sign-in is expired, missing or rejected, the Claude
-///    Desktop app's own sign-in for the same account (read-only).
+/// Official local readings are used without any request while younger than
+/// this; older ones are kept as the stale fallback.
+const LOCAL_FRESH: Duration = Duration::from_secs(180);
+/// Spacing between refresh-capable official-tool runs per provider.
+const OFFICIAL_TOOL_SPACING: Duration = Duration::from_secs(60);
+
+/// Pick the newest local reading. Returns it when fresh enough to answer
+/// without a request; otherwise records it as the stale fallback.
+fn serve_local(
+    locals: Vec<(UsageData, SystemTime, DataSource)>,
+    now: SystemTime,
+    fresh: Duration,
+) -> Option<UsageData> {
+    let (data, at, source) = locals.into_iter().max_by_key(|(_, at, _)| *at)?;
+    let age = now.duration_since(at).unwrap_or_default();
+    // A reading from before a passed reset describes the old window.
+    let predates_reset = [&data.session, &data.weekly].iter().any(|section| {
+        crate::provider_health::window_reset_since(section.resets_at, Some(at), now)
+    });
+    if !predates_reset && age < fresh {
+        diagnose::log_verbose(format!(
+            "usage served from local source={} age_s={}; no request",
+            source.name(),
+            age.as_secs()
+        ));
+        record_claude_observation(|o| {
+            o.observed_at = Some(at);
+            o.source = source;
+        });
+        return Some(data);
+    }
+    record_claude_observation(|o| {
+        o.fallback = Some((data, at));
+        o.fallback_source = source;
+    });
+    None
+}
+
+fn has_fallback() -> bool {
+    CLAUDE_OBSERVATION.with(|cell| cell.borrow().fallback.is_some())
+}
+
+/// Claude usage, model-free, in this order:
+/// 1. Official local readings (Claude Code statusLine, Claude Code's cache)
+///    when fresh: no request at all.
+/// 2. The official Claude Code CLI's control protocol (`get_usage`), which
+///    uses and renews its own sign-in (Windows install, else WSL).
+/// 3. Opt-in direct routes (OAuth usage endpoint, Claude Desktop sign-in),
+///    off unless enabled in `route_policy`.
+/// 4. Otherwise the newest local reading is returned as stale data.
 ///
-/// Nothing here refreshes or rotates a token: renewal is left to Claude Code
-/// and Claude Desktop, whose new credentials are picked up on the next tick.
+/// A sign-in warning is raised only when the official CLI itself reports
+/// that it is signed out; transient failures keep the last value.
 fn poll_claude_code() -> Result<UsageData, PollError> {
+    use crate::route_policy::{self, Route};
+    let now = SystemTime::now();
+    let cli = crate::claude_local::read();
+
+    let mut locals = Vec::new();
+    if route_policy::allowed(Route::ClaudeStatusLine) {
+        if let Some((data, at)) = crate::statusline::read_claude() {
+            locals.push((data, at, DataSource::StatusLine));
+        }
+    }
+    if route_policy::allowed(Route::ClaudeCodeCache) {
+        if let Some((data, at)) = cli.cached_usage.clone() {
+            locals.push((data, at, DataSource::ClaudeCodeCache));
+        }
+    }
+    if let Some(data) = serve_local(locals, now, LOCAL_FRESH) {
+        return Ok(data);
+    }
+
+    let mut official_error: Option<PollError> = None;
+    let mut official_ran = false;
+    if route_policy::ready(Route::ClaudeCliUsage) {
+        if let Some(target) = crate::claude_cli::target() {
+            official_ran = true;
+            match claude_cli_usage(&target) {
+                Ok(data) => return Ok(data),
+                Err(error) => official_error = error,
+            }
+        } else {
+            route_policy::record_failure(Route::ClaudeCliUsage, PollError::NoCredentials, None);
+        }
+    }
+
+    let oauth = route_policy::allowed(Route::ClaudeOAuthApi);
+    let desktop_on = route_policy::allowed(Route::ClaudeDesktop)
+        && CLAUDE_DESKTOP_SIGN_IN.load(std::sync::atomic::Ordering::Relaxed);
+    if oauth || desktop_on {
+        let fallback = CLAUDE_OBSERVATION.with(|cell| {
+            let o = cell.borrow();
+            (o.fallback.clone(), o.fallback_source)
+        });
+        let result = poll_claude_direct(&cli, oauth, desktop_on);
+        // The direct path records its own fallback; keep the newest one.
+        record_claude_observation(|o| {
+            let ours = fallback.0.as_ref().map(|(_, at)| *at);
+            let theirs = o.fallback.as_ref().map(|(_, at)| *at);
+            if ours > theirs {
+                o.fallback = fallback.0;
+                o.fallback_source = fallback.1;
+            }
+        });
+        if result.is_ok() || official_error.is_none() {
+            return result;
+        }
+    }
+
+    match official_error {
+        Some(error) => Err(error),
+        None if !official_ran && !has_fallback() => Err(PollError::NoCredentials),
+        None => Err(PollError::Unavailable),
+    }
+}
+
+/// `Ok` usage, `Err(Some(category))` to report, or `Err(None)` when the route
+/// could not run and the caller should fall through.
+fn claude_cli_usage(target: &crate::claude_cli::Target) -> Result<UsageData, Option<PollError>> {
+    use crate::claude_cli::CliError;
+    use crate::route_policy::{self, Route};
+    let started = std::time::Instant::now();
+    let Some(result) =
+        route_policy::single_flight(0, Duration::ZERO, || crate::claude_cli::get_usage(target))
+    else {
+        return Err(None);
+    };
+    diagnose::log(format!(
+        "Claude CLI usage route finished target={} elapsed_ms={} result={}",
+        target.label(),
+        started.elapsed().as_millis(),
+        match &result {
+            Ok(_) => "ok",
+            Err(CliError::NotInstalled) => "not_installed",
+            Err(CliError::Unsupported) => "unsupported",
+            Err(CliError::Unsafe) => "unsafe",
+            Err(CliError::Poll(e)) => e.category(),
+        }
+    ));
+    match result {
+        Ok(data) => {
+            route_policy::record_success(Route::ClaudeCliUsage);
+            record_claude_observation(|o| {
+                o.source = DataSource::ClaudeCli;
+                o.token_rotation_expected = true;
+            });
+            Ok(data)
+        }
+        Err(CliError::NotInstalled) => {
+            route_policy::record_failure(Route::ClaudeCliUsage, PollError::NoCredentials, None);
+            Err(None)
+        }
+        Err(CliError::Unsupported) => {
+            route_policy::record_failure(Route::ClaudeCliUsage, PollError::RequestFailed, None);
+            Err(None)
+        }
+        Err(CliError::Unsafe) => {
+            route_policy::disable(Route::ClaudeCliUsage, "turn_output_detected");
+            Err(None)
+        }
+        Err(CliError::Poll(PollError::AuthRequired | PollError::TokenExpired)) => {
+            // Ask the CLI itself before showing a sign-in warning: a refresh
+            // race or a transient backend error must not demand a new login.
+            let signed_in = route_policy::allowed(Route::ClaudeCliAuthStatus)
+                .then(|| crate::claude_cli::signed_in(target))
+                .flatten();
+            if signed_in.is_some() {
+                route_policy::record_success(Route::ClaudeCliAuthStatus);
+            }
+            let error = match signed_in {
+                Some(false) => PollError::AuthRequired,
+                _ => PollError::ServerError,
+            };
+            log_claude_state_change(
+                2,
+                format!(
+                    "Claude CLI usage auth failure; cli_signed_in={signed_in:?} reported={}",
+                    error.category()
+                ),
+            );
+            route_policy::record_failure(Route::ClaudeCliUsage, error, None);
+            Err(Some(error))
+        }
+        Err(CliError::Poll(error)) => {
+            route_policy::record_failure(Route::ClaudeCliUsage, error, None);
+            Err(Some(error))
+        }
+    }
+}
+
+/// The original direct routes (opt-in only): the CLI's OAuth token against
+/// the usage endpoint, then the Claude Desktop sign-in.
+fn poll_claude_direct(
+    cli: &crate::claude_local::CliState,
+    oauth: bool,
+    desktop_on: bool,
+) -> Result<UsageData, PollError> {
+    use crate::route_policy::{self, Route};
     static CLI_REJECTED: OnceLock<Mutex<crate::provider_health::RejectedCredential>> =
         OnceLock::new();
     static DESKTOP_REJECTED: OnceLock<Mutex<crate::provider_health::RejectedCredential>> =
@@ -823,27 +1112,45 @@ fn poll_claude_code() -> Result<UsageData, PollError> {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
     };
-    let cli = crate::claude_local::read();
-    let desktop = || {
-        CLAUDE_DESKTOP_SIGN_IN
-            .load(std::sync::atomic::Ordering::Relaxed)
-            .then(|| crate::claude_desktop::token_for_account(cli.desktop_expected()))
+    // The caller already considered Claude Code's cache.
+    let without_cache = crate::claude_local::CliState {
+        cached_usage: None,
+        ..cli.clone()
+    };
+    let desktop =
+        || desktop_on.then(|| crate::claude_desktop::token_for_account(cli.desktop_expected()));
+    let credentials = if oauth {
+        read_first_credentials()
+    } else {
+        None
     };
     let result = poll_claude_sources(
-        &cli,
+        &without_cache,
         SystemTime::now(),
-        read_first_credentials(),
+        credentials,
         desktop,
         &mut lock(&CLI_REJECTED),
         &mut lock(&DESKTOP_REJECTED),
         fetch_usage_with_fallback,
     );
-    if result.is_ok() {
-        log_claude_state_change(2, "Claude sign-in available".to_string());
+    let used_desktop = CLAUDE_OBSERVATION.with(|cell| cell.borrow().account_override.is_some());
+    let route = if used_desktop || !oauth {
+        Route::ClaudeDesktop
+    } else {
+        Route::ClaudeOAuthApi
+    };
+    match &result {
+        Ok(_) => {
+            route_policy::record_success(route);
+            log_claude_state_change(2, "Claude sign-in available".to_string());
+            if route == Route::ClaudeDesktop {
+                record_claude_observation(|o| o.source = DataSource::ClaudeDesktop);
+            }
+        }
+        Err(error) => route_policy::record_failure(route, *error, None),
     }
     result
 }
-
 fn poll_claude_sources(
     cli: &crate::claude_local::CliState,
     now: SystemTime,
@@ -954,26 +1261,181 @@ fn fetch_claude_passively(
     result
 }
 
+/// Codex usage, model-free, in this order:
+/// 1. Codex's own session log when fresh: no request.
+/// 2. The official Codex app-server (`account/rateLimits/read`), which uses
+///    and renews its own sign-in.
+/// 3. The opt-in direct usage endpoint with `auth.json`'s token.
+/// 4. Otherwise the newest session-log reading as stale data.
 fn poll_codex() -> Result<UsageData, PollError> {
-    let creds = match read_codex_credentials() {
-        Some(creds) => creds,
-        None => {
-            diagnose::log("Codex usage poll failed: no Codex credentials found");
-            return Err(PollError::NoCredentials);
+    use crate::route_policy::{self, Route};
+    let now = SystemTime::now();
+    let mut locals = Vec::new();
+    if route_policy::allowed(Route::CodexSessionLog) {
+        if let Some((data, at)) = crate::codex_local::read_session_log() {
+            locals.push((data, at, DataSource::CodexSessionLog));
         }
-    };
+    }
+    if let Some(data) = serve_local(locals, now, LOCAL_FRESH) {
+        route_policy::record_success(Route::CodexSessionLog);
+        return Ok(data);
+    }
 
-    fetch_codex_usage(&creds.access_token, creds.account_id.as_deref())
+    let mut official_error = None;
+    if route_policy::ready(Route::CodexAppServer) {
+        match codex_app_server_usage() {
+            Ok(data) => return Ok(data),
+            Err(error) => official_error = error,
+        }
+    }
+
+    if route_policy::allowed(Route::CodexBackendApi) {
+        let result = match read_codex_credentials() {
+            Some(creds) => fetch_codex_usage(&creds.access_token, creds.account_id.as_deref()),
+            None => Err(PollError::NoCredentials),
+        };
+        match &result {
+            Ok(_) => route_policy::record_success(Route::CodexBackendApi),
+            Err(error) => route_policy::record_failure(Route::CodexBackendApi, *error, None),
+        }
+        if result.is_ok() || official_error.is_none() {
+            return result;
+        }
+    }
+
+    match official_error {
+        Some(error) => Err(error),
+        None if has_fallback() => Err(PollError::Unavailable),
+        None if read_codex_credentials().is_none() => Err(PollError::NoCredentials),
+        None => Err(PollError::Unavailable),
+    }
 }
 
+fn codex_app_server_usage() -> Result<UsageData, Option<PollError>> {
+    use crate::codex_local::AppServerError;
+    use crate::route_policy::{self, Route};
+    let started = std::time::Instant::now();
+    let Some(result) =
+        route_policy::single_flight(1, Duration::ZERO, crate::codex_local::read_rate_limits)
+    else {
+        return Err(None);
+    };
+    diagnose::log(format!(
+        "Codex app-server usage route finished elapsed_ms={} result={}",
+        started.elapsed().as_millis(),
+        match &result {
+            Ok(_) => "ok",
+            Err(AppServerError::NotInstalled) => "not_installed",
+            Err(AppServerError::Unsupported) => "unsupported",
+            Err(AppServerError::Unsafe) => "unsafe",
+            Err(AppServerError::Poll(e)) => e.category(),
+        }
+    ));
+    match result {
+        Ok(data) => {
+            route_policy::record_success(Route::CodexAppServer);
+            record_claude_observation(|o| {
+                o.source = DataSource::CodexAppServer;
+                o.token_rotation_expected = true;
+            });
+            Ok(data)
+        }
+        Err(AppServerError::NotInstalled) => {
+            route_policy::record_failure(Route::CodexAppServer, PollError::NoCredentials, None);
+            Err(None)
+        }
+        Err(AppServerError::Unsupported) => {
+            route_policy::record_failure(Route::CodexAppServer, PollError::RequestFailed, None);
+            Err(None)
+        }
+        Err(AppServerError::Unsafe) => {
+            route_policy::disable(Route::CodexAppServer, "turn_activity_detected");
+            Err(None)
+        }
+        Err(AppServerError::Poll(error)) => {
+            route_policy::record_failure(Route::CodexAppServer, error, None);
+            Err(Some(error))
+        }
+    }
+}
+/// Antigravity usage, model-free, in this order:
+/// 1. The Antigravity CLI statusLine payload when fresh: no request.
+/// 2. The Antigravity CLI's `/usage` (opt-in; headless use unverified).
+/// 3. Antigravity's loopback language server (opt-in).
+/// 4. Google's quota service with the stored credential (opt-in).
+/// 5. Otherwise the newest statusLine reading as stale data.
 fn poll_antigravity() -> Result<UsageData, PollError> {
-    // Antigravity's own language server reports every quota group with both
-    // windows, exactly as its panel shows them. Google's service is the
-    // fallback when Antigravity is not running.
-    if let Some(result) = fetch_antigravity_local_usage() {
+    use crate::route_policy::{self, Route};
+    let now = SystemTime::now();
+    let mut stale_error = None;
+    if route_policy::allowed(Route::AntigravityStatusLine) {
+        if let Some((summary, at, _account)) = crate::statusline::read_antigravity_summary() {
+            match serde_json::from_value::<AntigravityQuotaSummaryResponse>(summary)
+                .map_err(|_| PollError::RequestFailed)
+                .and_then(antigravity_usage_from_summary)
+            {
+                Ok(data) => {
+                    if let Some(data) =
+                        serve_local(vec![(data, at, DataSource::StatusLine)], now, LOCAL_FRESH)
+                    {
+                        route_policy::record_success(Route::AntigravityStatusLine);
+                        return Ok(data);
+                    }
+                }
+                // The chosen group is not in the payload: never substitute.
+                Err(error) => stale_error = Some(error),
+            }
+        }
+    }
+
+    if route_policy::ready(Route::AntigravityCli) {
+        match fetch_antigravity_cli_usage() {
+            Some(Ok(data)) => {
+                route_policy::record_success(Route::AntigravityCli);
+                record_claude_observation(|o| {
+                    o.source = DataSource::AntigravityCli;
+                    o.token_rotation_expected = true;
+                });
+                return Ok(data);
+            }
+            Some(Err(error)) => route_policy::record_failure(Route::AntigravityCli, error, None),
+            None => {}
+        }
+    }
+
+    if route_policy::ready(Route::AntigravityLanguageServer) {
+        if let Some(result) = fetch_antigravity_local_usage() {
+            match &result {
+                Ok(_) => {
+                    route_policy::record_success(Route::AntigravityLanguageServer);
+                    record_claude_observation(|o| o.source = DataSource::AntigravityLanguageServer);
+                }
+                Err(error) => {
+                    route_policy::record_failure(Route::AntigravityLanguageServer, *error, None)
+                }
+            }
+            return result;
+        }
+    }
+
+    if route_policy::allowed(Route::AntigravityCloudCode) {
+        let result = poll_antigravity_cloudcode();
+        match &result {
+            Ok(_) => route_policy::record_success(Route::AntigravityCloudCode),
+            Err(error) => route_policy::record_failure(Route::AntigravityCloudCode, *error, None),
+        }
         return result;
     }
 
+    // With only local routes enabled and nothing written yet there is no
+    // sign-in to ask for: show "--" rather than a re-login warning.
+    match stale_error {
+        Some(error) => Err(error),
+        None => Err(PollError::Unavailable),
+    }
+}
+
+fn poll_antigravity_cloudcode() -> Result<UsageData, PollError> {
     let creds = match read_antigravity_credentials() {
         Some(creds) => creds,
         None => {
@@ -981,7 +1443,6 @@ fn poll_antigravity() -> Result<UsageData, PollError> {
             return Err(PollError::NoCredentials);
         }
     };
-
     // An access token past its stored expiry is rejected by every endpoint;
     // wait for Antigravity to sign in again instead of sending it.
     if antigravity_token_expired(creds.expiry.as_deref(), SystemTime::now()) {
@@ -996,6 +1457,107 @@ fn poll_antigravity() -> Result<UsageData, PollError> {
     fetch_antigravity_usage(&creds.access_token)
 }
 
+fn antigravity_cli_path() -> Option<PathBuf> {
+    if let Some(path) = dirs::data_local_dir()
+        .map(|dir| dir.join("agy").join("bin").join("agy.exe"))
+        .filter(|path| path.is_file())
+    {
+        return Some(path);
+    }
+    let path = std::env::var_os("PATH")?;
+    std::env::split_paths(&path)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("agy.exe"))
+        .find(|path| path.is_file())
+}
+
+#[derive(Deserialize)]
+struct AntigravityCliResult {
+    status: Option<String>,
+    command: Option<AntigravityCliCommand>,
+}
+
+#[derive(Deserialize)]
+struct AntigravityCliCommand {
+    name: Option<String>,
+    data: Option<serde_json::Value>,
+}
+
+/// `agy --print /usage --output-format json`; `None` when the CLI is absent
+/// or another refresh-capable run is in flight. Accepted only as a local
+/// command result (`command.name == "usage"`); any other envelope (a model
+/// response) disables the route for the session.
+fn fetch_antigravity_cli_usage() -> Option<Result<UsageData, PollError>> {
+    let path = antigravity_cli_path()?;
+    let mut command = Command::new(&path);
+    command
+        .current_dir(path.parent()?)
+        .args([
+            "--print",
+            "/usage",
+            "--output-format",
+            "json",
+            "--print-timeout",
+            "15s",
+        ])
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null());
+    let output = crate::route_policy::single_flight(2, OFFICIAL_TOOL_SPACING, || {
+        run_with_timeout(&mut command, Duration::from_secs(20))
+    })?;
+    Some(match output {
+        Some(output) => parse_antigravity_cli_output(&output.stdout),
+        None => Err(PollError::ServerError),
+    })
+}
+
+fn parse_antigravity_cli_output(stdout: &[u8]) -> Result<UsageData, PollError> {
+    let Ok(result) = serde_json::from_slice::<AntigravityCliResult>(stdout) else {
+        return Err(PollError::RequestFailed);
+    };
+    let Some(command) = result
+        .command
+        .filter(|c| c.name.as_deref() == Some("usage"))
+    else {
+        crate::route_policy::disable(
+            crate::route_policy::Route::AntigravityCli,
+            "not_a_local_command_result",
+        );
+        return Err(PollError::Unavailable);
+    };
+    if result.status.as_deref() != Some("SUCCESS") {
+        return Err(PollError::ServerError);
+    }
+    // The CLI reports snake_case groups; map them to the summary shape.
+    let data = command.data.unwrap_or_default();
+    let groups: Vec<serde_json::Value> = data["groups"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|group| {
+            let buckets: Vec<serde_json::Value> = group["buckets"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|b| {
+                    serde_json::json!({
+                        "bucketId": b["id"],
+                        "window": b["window"],
+                        "remainingFraction": b["remaining_fraction"],
+                        "resetTime": b["reset_time"],
+                    })
+                })
+                .collect();
+            serde_json::json!({"displayName": group["name"], "buckets": buckets})
+        })
+        .collect();
+    serde_json::from_value::<AntigravityQuotaSummaryResponse>(serde_json::json!({"groups": groups}))
+        .map_err(|_| PollError::RequestFailed)
+        .and_then(antigravity_usage_from_summary)
+}
 // Monitoring never launches inference for authentication. Claude Code refreshes
 // its own credentials when the user signs in; we watch those changes.
 fn refresh_or_fallback(creds: Credentials) -> Result<Credentials, PollError> {
@@ -1006,174 +1568,26 @@ fn refresh_or_fallback(creds: Credentials) -> Result<Credentials, PollError> {
     }
 }
 
-/// Ask Codex's own auth manager to refresh OAuth without starting a model task.
-/// This uses the app-server's documented account/read refreshToken operation.
+/// Ask Codex's own auth manager to renew its sign-in without starting a model
+/// task (`account/read {refreshToken: true}` on the app-server), at most one
+/// run at a time across monitor processes.
 pub fn refresh_codex_token_model_free() -> bool {
-    let codex_path = resolve_windows_codex_path();
     diagnose::log("starting model-free Codex app-server auth refresh");
-    let mut command = codex_command(&codex_path, &["app-server", "--stdio"]);
-    command
-        .creation_flags(CREATE_NO_WINDOW)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
-
-    let mut child = match command.spawn() {
-        Ok(c) => c,
-        Err(error) => {
-            diagnose::log_error(
-                "unable to start Codex app-server for model-free refresh",
-                error,
-            );
-            return false;
-        }
-    };
-    let Some(mut stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        return false;
-    };
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        return false;
-    };
-    let (sender, receiver) = mpsc::channel::<String>();
-    let reader = std::thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            match line {
-                Ok(line) => {
-                    if sender.send(line).is_err() {
-                        break;
-                    }
-                }
-                _ => break,
-            }
-        }
+    let result = crate::route_policy::single_flight(1, OFFICIAL_TOOL_SPACING, || {
+        crate::codex_local::refresh_auth()
     });
-
-    let initialized = write_app_server_request(&mut stdin, app_server_initialize_request())
-        && receive_app_server_response(&receiver, 1).is_some_and(|response| {
-            response.get("error").is_none() && response.get("result").is_some()
-        });
-
-    let refreshed = if initialized
-        && write_app_server_request(&mut stdin, app_server_initialized_notification())
-        && write_app_server_request(&mut stdin, app_server_account_refresh_request())
-    {
-        receive_app_server_response(&receiver, 2).is_some_and(|response| {
-            response.get("error").is_none() && response.get("result").is_some()
-        })
+    if result == Some(true) {
+        crate::route_policy::credentials_changed(1);
+        true
     } else {
         false
-    };
-
-    drop(stdin);
-    let started = std::time::Instant::now();
-    loop {
-        match child.try_wait() {
-            Ok(Some(_)) => break,
-            Ok(None) if started.elapsed() < Duration::from_secs(2) => {
-                std::thread::sleep(Duration::from_millis(50));
-            }
-            _ => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break;
-            }
-        }
     }
-    let _ = reader.join();
-    diagnose::log(format!(
-        "model-free Codex app-server auth refresh {}",
-        if refreshed { "completed" } else { "failed" }
-    ));
-    refreshed
 }
-
 /// Last-resort legacy recovery. Callers gate this behind passive retries and a
 /// persistent cooldown; unlike app-server refresh, this may consume model use.
 pub fn run_codex_exec_last_resort() -> bool {
     diagnose::log("model-consuming Codex recovery disabled; sign in through the official CLI");
     false
-}
-
-fn codex_command(codex_path: &str, args: &[&str]) -> Command {
-    if codex_path.to_ascii_lowercase().ends_with(".cmd") {
-        let mut command = Command::new("cmd.exe");
-        command.arg("/c").arg(codex_path).args(args);
-        command
-    } else if codex_path.to_ascii_lowercase().ends_with(".ps1") {
-        let mut command = Command::new("powershell.exe");
-        command
-            .arg("-NoProfile")
-            .arg("-ExecutionPolicy")
-            .arg("Bypass")
-            .arg("-File")
-            .arg(codex_path)
-            .args(args);
-        command
-    } else {
-        let mut command = Command::new(codex_path);
-        command.args(args);
-        command
-    }
-}
-
-fn write_app_server_request(
-    stdin: &mut std::process::ChildStdin,
-    value: serde_json::Value,
-) -> bool {
-    serde_json::to_writer(&mut *stdin, &value).is_ok()
-        && stdin.write_all(b"\n").is_ok()
-        && stdin.flush().is_ok()
-}
-
-fn app_server_initialize_request() -> serde_json::Value {
-    serde_json::json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "initialize",
-        "params": {
-            "clientInfo": {
-                "name": "codex_usage_monitor",
-                "title": "Codex Usage Monitor",
-                "version": crate::build_info::VERSION
-            },
-            "capabilities": {"experimentalApi": false}
-        }
-    })
-}
-
-fn app_server_initialized_notification() -> serde_json::Value {
-    serde_json::json!({"jsonrpc":"2.0","method":"initialized","params":{}})
-}
-
-fn app_server_account_refresh_request() -> serde_json::Value {
-    serde_json::json!({
-        "jsonrpc":"2.0",
-        "id":2,
-        "method":"account/read",
-        "params":{"refreshToken":true}
-    })
-}
-
-fn receive_app_server_response(
-    receiver: &mpsc::Receiver<String>,
-    request_id: u64,
-) -> Option<serde_json::Value> {
-    let deadline = std::time::Instant::now() + Duration::from_secs(15);
-    loop {
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        if remaining.is_zero() {
-            return None;
-        }
-        let line = receiver.recv_timeout(remaining).ok()?;
-        let Ok(message) = serde_json::from_str::<serde_json::Value>(&line) else {
-            continue;
-        };
-        if message.get("id").and_then(serde_json::Value::as_u64) == Some(request_id) {
-            return Some(message);
-        }
-    }
 }
 
 /// Spawn a command and wait up to `timeout` for it to finish.
@@ -1257,41 +1671,6 @@ fn claude_user_install_candidates(home: &std::path::Path) -> Vec<PathBuf> {
         bin.join("claude.exe"),
         bin.join("claude"),
     ]
-}
-
-fn resolve_windows_codex_path() -> String {
-    for name in &["codex.cmd", "codex.ps1", "codex.exe", "codex"] {
-        if Command::new(name)
-            .arg("--version")
-            .creation_flags(CREATE_NO_WINDOW)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status()
-            .is_ok()
-        {
-            return name.to_string();
-        }
-    }
-
-    for name in &["codex.cmd", "codex.ps1", "codex.exe", "codex"] {
-        if let Ok(output) = Command::new("where.exe")
-            .arg(name)
-            .creation_flags(CREATE_NO_WINDOW)
-            .output()
-        {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                if let Some(first_line) = stdout.lines().next() {
-                    let path = first_line.trim().to_string();
-                    if !path.is_empty() {
-                        return path;
-                    }
-                }
-            }
-        }
-    }
-
-    "codex.cmd".to_string()
 }
 
 fn build_agent() -> Result<ureq::Agent, PollError> {
@@ -1563,7 +1942,7 @@ fn codex_window_kind(window: &CodexRateLimitWindow) -> Option<UsageWindowKind> {
 fn codex_section_from_window(window: &CodexRateLimitWindow) -> UsageSection {
     UsageSection {
         percentage: window.used_percent,
-        resets_at: unix_to_system_time(Some(window.reset_at)),
+        resets_at: unix_to_system_time(window.reset_at),
         available: true,
     }
 }
@@ -2450,6 +2829,30 @@ fn is_leap(y: u64) -> bool {
 }
 
 /// Format a usage section for the compact taskbar display.
+/// Installed WSL distributions (names only).
+pub fn wsl_distros() -> Vec<String> {
+    list_wsl_distros()
+}
+
+/// Spawn and wait with a deadline; `None` on spawn failure or timeout.
+pub fn run_command_with_timeout(
+    cmd: &mut Command,
+    timeout: Duration,
+) -> Option<std::process::Output> {
+    run_with_timeout(cmd, timeout)
+}
+
+pub fn parse_iso8601_public(s: Option<&str>) -> Option<SystemTime> {
+    parse_iso8601(s)
+}
+
+/// Normalize a Codex usage payload in the usage endpoint's shape (also built
+/// from app-server and session-log readings).
+pub fn codex_usage_from_value(value: serde_json::Value) -> Option<UsageData> {
+    let response: CodexUsageResponse = serde_json::from_value(value).ok()?;
+    codex_usage_from_response(response)
+}
+
 pub fn format_line(
     section: &UsageSection,
     strings: Strings,
@@ -2472,6 +2875,39 @@ pub fn format_line(
         pct
     } else {
         format!("{pct} {cd}")
+    }
+}
+
+/// Percentage plus the local reset time: the 5-hour window shows only the
+/// time of day (`03:20`), even when it falls after midnight, and the weekly
+/// window only the date (`12/07`).
+pub fn format_clock_line(
+    section: &UsageSection,
+    display_remaining: bool,
+    window: UsageWindowKind,
+) -> String {
+    let percentage = if display_remaining {
+        remaining_percentage(section.percentage)
+    } else {
+        section.percentage.clamp(0.0, 100.0)
+    };
+    let pct = format_percent(percentage);
+    match section
+        .resets_at
+        .and_then(native_interop::system_time_to_local)
+    {
+        Some(reset) => format!("{pct} {}", clock_reset_label(reset, window)),
+        None => pct,
+    }
+}
+
+fn clock_reset_label(
+    reset: windows::Win32::Foundation::SYSTEMTIME,
+    window: UsageWindowKind,
+) -> String {
+    match window {
+        UsageWindowKind::Session => format!("{:02}:{:02}", reset.wHour, reset.wMinute),
+        UsageWindowKind::Weekly => format!("{:02}/{:02}", reset.wMonth, reset.wDay),
     }
 }
 
@@ -3518,6 +3954,35 @@ garbage line provider request started provider=claude
     }
 
     #[test]
+    fn clock_mode_shows_time_only_for_five_hours_and_date_only_for_weekly() {
+        let next_day = windows::Win32::Foundation::SYSTEMTIME {
+            wYear: 2026,
+            wMonth: 12,
+            wDay: 1,
+            wHour: 3,
+            wMinute: 20,
+            ..Default::default()
+        };
+        assert_eq!(
+            clock_reset_label(next_day, UsageWindowKind::Session),
+            "03:20"
+        );
+        assert_eq!(
+            clock_reset_label(next_day, UsageWindowKind::Weekly),
+            "12/01"
+        );
+        let section = UsageSection {
+            percentage: 33.0,
+            resets_at: None,
+            available: true,
+        };
+        assert_eq!(
+            format_clock_line(&section, false, UsageWindowKind::Session),
+            "33%"
+        );
+    }
+
+    #[test]
     fn simplified_chinese_codex_reset_display_remains_localized() {
         let section = UsageSection {
             percentage: 0.0,
@@ -3563,25 +4028,6 @@ garbage line provider request started provider=claude
         );
         assert_eq!(jwt_expiration_unix("not-a-jwt"), None);
         assert_eq!(jwt_expiration_unix("a.!!!!.b"), None);
-    }
-
-    #[test]
-    fn model_free_refresh_uses_official_app_server_account_read() {
-        let initialize = app_server_initialize_request();
-        assert_eq!(initialize["method"], "initialize");
-        assert_eq!(
-            initialize["params"]["clientInfo"]["name"],
-            "codex_usage_monitor"
-        );
-        assert_eq!(
-            app_server_initialized_notification()["method"],
-            "initialized"
-        );
-
-        let refresh = app_server_account_refresh_request();
-        assert_eq!(refresh["method"], "account/read");
-        assert_eq!(refresh["params"]["refreshToken"], true);
-        assert_eq!(refresh["id"], 2);
     }
 
     #[test]

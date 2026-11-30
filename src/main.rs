@@ -2,8 +2,10 @@
 
 mod antigravity_local;
 mod build_info;
+mod claude_cli;
 mod claude_desktop;
 mod claude_local;
+mod codex_local;
 mod codex_mcp;
 mod diagnose;
 mod localization;
@@ -19,6 +21,8 @@ mod quota_popup;
 mod recovery_events;
 mod retry_after;
 mod rounded_bars;
+mod route_policy;
+mod statusline;
 mod taskbar_layout;
 mod theme;
 mod tray_icon;
@@ -27,6 +31,11 @@ mod window;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    // statusLine mode runs on every status line refresh of Claude Code or the
+    // Antigravity CLI: no log initialisation, no window, no network.
+    if let Some(code) = statusline::handle_cli(&args) {
+        std::process::exit(code);
+    }
     let diagnose_enabled = args.iter().any(|arg| arg == "--diagnose");
     match diagnose::init(diagnose_enabled) {
         Ok(path) => {
@@ -62,6 +71,17 @@ fn main() {
             None => 2,
         };
         diagnose::log(format!("claude sign-in probe exited with code {code}"));
+        std::process::exit(code);
+    }
+
+    // Read-only route check: one poll per provider through the configured
+    // routes; prints sources, freshness and error categories, never tokens.
+    if let Some(index) = args.iter().position(|arg| arg == "--probe-routes") {
+        let report = poller::probe_routes();
+        let code = match args.get(index + 1).filter(|path| !path.starts_with("--")) {
+            Some(path) => i32::from(std::fs::write(path, report).is_err()),
+            None => 2,
+        };
         std::process::exit(code);
     }
 

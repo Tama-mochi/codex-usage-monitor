@@ -50,7 +50,7 @@ It downloads the latest fork release, verifies its SHA-256 and installs it per u
 - Automatic, manual and dragged positions all stay left of the notification area (Show hidden icons, tray icons and clock); taskbar layout changes are always reconciled, even when they arrive in bursts.
 - Multi-monitor taskbar placement, notification-area integration, and Start with Windows support.
 - Optional Claude Code and Google Antigravity monitoring where their local applications and credentials are available.
-- Antigravity quota groups (Gemini Models, Claude and GPT models, Gemini 4 Argon), each with its own 5-hour and weekly windows. They are read from Antigravity's own local server while Antigravity is open. When Antigravity is closed, the monitor falls back to Google's quota service, which may report fewer groups. **Models > Antigravity quota** picks the group: **Auto** shows Gemini Models first. A chosen group that the current source does not report keeps its last value, marked `!`, and is never replaced by another group's value. The hover popup names the group shown.
+- Antigravity quota groups (Gemini Models, Claude and GPT models, Gemini 4 Argon), each with its own 5-hour and weekly windows. By default they are read from the Antigravity CLI's official **statusLine** payload (`codex-usage.exe --statusline antigravity`), with no request. Antigravity's local language server, the CLI's `/usage` and Google's quota service remain available as opt-in routes (`route_policy`, see [docs/routes.md](docs/routes.md)); the latter may report fewer groups. **Models > Antigravity quota** picks the group: **Auto** shows Gemini Models first. A chosen group that the current source does not report keeps its last value, marked `!`, and is never replaced by another group's value. The hover popup names the group shown.
 
 ## Usage
 
@@ -92,10 +92,11 @@ When enabled in Settings, the monitor hosts a loopback-only MCP server at:
 http://127.0.0.1:46827/mcp
 ```
 
-It exposes two separate read-only tools:
+It exposes three separate read-only tools:
 
 - `get_codex_usage`
 - `get_claude_usage`
+- `get_monitor_status` (enabled routes, last success, last error category, backoff; no credentials)
 
 The tools return the latest cached provider snapshot, including quota windows, freshness, polling metadata, and Credits where available. A tool call never starts a provider poll, authentication flow, model task, or credential operation.
 
@@ -115,25 +116,25 @@ claude mcp add --transport http --scope user codex_usage_monitor http://127.0.0.
 
 Start a new Claude Code session afterwards. In the Claude desktop app's Code tab, `/mcp` opens the account Connectors screen, which does not list user-config servers; the tools are still available to new sessions.
 
-Each result includes `data_source`: `live` (this monitor's request), `claude_code_cache` (Claude Code's own cached reading), `restored_snapshot` (the last values saved before a restart, always reported `stale` until refreshed) or `null` when nothing is known. A window whose reset has passed since its values were observed is reported as `null` rather than as its old percentage.
+Each result includes `data_source`: `claude_cli`, `codex_app_server` (official tools), `statusline`, `claude_code_cache`, `codex_session_log` (official local readings), `live` / `claude_desktop` / `antigravity_*` (opt-in routes), `restored_snapshot` (the last values saved before a restart, always reported `stale` until refreshed) or `null` when nothing is known. A window whose reset has passed since its values were observed is reported as `null` rather than as its old percentage.
 
 For an agent using the tools, query usage at meaningful milestones rather than continuously. Check before starting another large work phase, and if a quota is low, finish or preserve the current coherent unit instead of blindly starting a large new phase.
 
 ## Claude support and authentication
 
-Claude usage comes from the same read-only usage endpoint Claude Code uses. Each Claude tick uses the first of these that works, without ever refreshing, rotating or writing a credential:
+Monitoring never spends model quota, API billing or extra credits: no prompt, no model turn, no OAuth refresh by this monitor. Each Claude tick uses the first route that works (details and the full policy: [docs/routes.md](docs/routes.md)):
 
-1. **Claude Code's own cached reading** (`cachedUsageUtilization` in `~/.claude.json`) when the CLI fetched it within the last two minutes and it belongs to the CLI's signed-in account. No request is made.
-2. **The Claude Code CLI sign-in** (`~/.claude/.credentials.json`).
-3. **The Claude desktop app's own sign-in**, read-only, when the CLI sign-in is expired, missing or rejected. Claude Desktop keeps this sign-in fresh while you use it (including its Code tab), whereas the CLI file only renews when the CLI itself runs. Only an entry for the CLI's signed-in account is used, decrypted with the current Windows user's DPAPI key; the token is held in memory for the request and never logged or saved. This fallback is **off unless you turn it on**. **Settings > Use Claude Desktop sign-in (read-only)** explains what it reads and sends, and asks before enabling it. The same menu item turns it off again; it is saved as `use_claude_desktop_sign_in` in `settings.json`.
+1. **Official local readings**, when younger than three minutes: the Claude Code **statusLine** snapshot (`codex-usage.exe --statusline claude` as your status line; Claude Code documents that the status line consumes no tokens) or Claude Code's own cached reading in `~/.claude.json`. No request is made.
+2. **The official Claude Code CLI**, started in Agent SDK stream-json mode (`claude -p --input-format stream-json ...`) that receives only the `initialize` and `get_usage` control requests and never a user message, so no turn can start. MCP servers, settings hooks, tools and session persistence are disabled for it; any turn output kills it and disables the route. The CLI uses and renews its own sign-in. A Windows install is preferred, otherwise a native install inside WSL.
+3. **Opt-in direct routes** (the CLI's OAuth token against the usage endpoint, the Claude Desktop sign-in) remain available but are **off** until enabled under `route_policy` in `settings.json`, because they use a credential directly.
 
-If no sign-in is usable, the monitor keeps the last values marked stale (`!`) and waits; as soon as Claude Code or Claude Desktop refreshes its own sign-in, the next tick resumes without restarting the widget. A rejected token is never resent until it changes. The monitor never runs a model request, `claude -p`, or an OAuth refresh to force renewal. Unattended renewal of the CLI sign-in is not automated; see `docs/troubleshooting.md`.
+A sign-in warning (`!`) appears only when `claude auth status` reports that the CLI is signed out. Otherwise failures back off per route with jitter, and the last values stay visible marked stale.
 
 The last successful values of each provider are saved to `%APPDATA%\CodexUsage\quota-*.json` (percentages, reset and update times and an opaque account fingerprint only) and restored at startup, shown stale until the first successful refresh. A snapshot from another account, a corrupt file, or one older than eight days is ignored.
 
 ## Codex authentication
 
-Normal Codex usage polling is passive and reads quota data from the Codex usage endpoint. Authentication recovery uses credential watching and the official model-free Codex app-server account refresh. Automatic model-consuming recovery (`codex exec`) is disabled.
+Codex usage comes from Codex's own session logs when they are fresh (no request), otherwise from `account/rateLimits/read` on the official `codex app-server`, which never starts a thread or turn and renews its own sign-in. After repeated auth failures the monitor asks the app-server's auth manager to refresh (`account/read {refreshToken:true}`), single-flight across processes. The direct usage endpoint with `auth.json`'s token is opt-in (`route_policy.codex_backend_usage_api`). Automatic model-consuming recovery (`codex exec`) is disabled.
 
 ## Logging
 
@@ -183,7 +184,7 @@ The settings file includes display modes, bar color, polling, alerts, provider s
 
 ## Privacy
 
-The monitor reads local authentication data for enabled providers and requests usage information directly from their services. It has no separate telemetry, analytics service, or application backend, and it does not upload project files. While Antigravity is open, the monitor reads the temporary local key from the command line of Antigravity's bundled language server. It sends that key only to that process on `127.0.0.1` to read the quota summary. The key is never logged or stored. The optional MCP server is local, loopback-only, read-only usage telemetry.
+By default the monitor reads usage only from official local files (statusLine snapshots, Claude Code's cache, Codex session logs) and from the official Claude Code CLI and Codex app-server, which use their own sign-in; it does not read or send credentials itself. statusLine snapshots keep quota figures only (no session ids, paths or e-mail addresses). Opt-in routes in `route_policy` read local authentication data and request usage directly. It has no separate telemetry, analytics service, or application backend, and it does not upload project files. Only when the opt-in `antigravity_language_server` route is enabled and Antigravity is open, the monitor reads the temporary local key from the command line of Antigravity's bundled language server. It sends that key only to that process on `127.0.0.1` to read the quota summary. The key is never logged or stored. The optional MCP server is local, loopback-only, read-only usage telemetry.
 
 ## Upstream, attribution, and license
 
