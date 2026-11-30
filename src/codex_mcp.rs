@@ -502,23 +502,13 @@ fn handle_rpc_at(request: &Value, now: SystemTime) -> Option<Value> {
         "ping" => json!({}),
         "tools/list" => json!({"tools": [
             read_only_tool("get_codex_usage", "Get Codex usage", "Read the latest cached Codex quota and credit snapshot. This tool never triggers a usage poll."),
-            read_only_tool("get_claude_usage", "Get Claude usage", "Read the latest cached Claude quota snapshot. This tool never triggers a usage poll."),
-            read_only_tool("get_monitor_status", "Get monitor status", "Read which acquisition routes are enabled, their last success, last error category and backoff. Never triggers a poll and contains no credentials.")
+            read_only_tool("get_claude_usage", "Get Claude usage", "Read the latest cached Claude quota snapshot. This tool never triggers a usage poll.")
         ]}),
         "tools/call" => {
             let arguments_supported = params.get("arguments").is_none_or(|arguments| {
                 arguments.as_object().is_some_and(serde_json::Map::is_empty)
             });
             let tool_name = params.get("name").and_then(Value::as_str);
-            if tool_name == Some("get_monitor_status") && arguments_supported {
-                let data = crate::route_policy::status_json();
-                let text = serde_json::to_string(&data).unwrap_or_else(|_| "{}".to_string());
-                return Some(json!({"jsonrpc":"2.0","id":id_copy,"result":{
-                    "content":[{"type":"text","text":text}],
-                    "structuredContent":data,
-                    "isError":false
-                }}));
-            }
             if !matches!(tool_name, Some("get_codex_usage" | "get_claude_usage"))
                 || !arguments_supported
             {
@@ -951,31 +941,17 @@ mod tests {
     }
 
     #[test]
-    fn tool_catalog_exposes_only_read_only_tools() {
+    fn tool_catalog_exposes_two_separate_read_only_tools() {
         let response = handle_rpc_at(
             &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
             SystemTime::now(),
         )
         .unwrap();
         let tools = response["result"]["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 2);
         assert_eq!(tools[0]["name"], "get_codex_usage");
         assert_eq!(tools[1]["name"], "get_claude_usage");
-        assert_eq!(tools[2]["name"], "get_monitor_status");
-        for tool in tools {
-            assert_eq!(tool["annotations"]["readOnlyHint"], true);
-            assert_eq!(tool["annotations"]["destructiveHint"], false);
-            assert_eq!(tool["inputSchema"]["additionalProperties"], false);
-        }
-        let status = handle_rpc_at(
-            &json!({"jsonrpc":"2.0","id":2,"method":"tools/call",
-                    "params":{"name":"get_monitor_status","arguments":{}}}),
-            SystemTime::now(),
-        )
-        .unwrap();
-        let text = status["result"]["content"][0]["text"].as_str().unwrap();
-        assert!(text.contains("codex_app_server"));
-        assert!(!text.to_ascii_lowercase().contains("token\":\""));
+        assert_eq!(tools[0]["annotations"]["readOnlyHint"], true);
     }
 
     #[test]

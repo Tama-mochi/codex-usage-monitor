@@ -18,6 +18,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::Shell::{ExtractIconExW, ShellExecuteW};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+use crate::build_info;
 use crate::codex_mcp;
 use crate::diagnose;
 use crate::localization::{self, LanguageId, Strings};
@@ -34,9 +35,6 @@ use crate::taskbar_layout::{self, LayoutAction, LayoutEventGate};
 use crate::theme;
 use crate::tray_icon;
 use crate::updater::{self, ReleaseDescriptor, UpdateCheckResult};
-
-#[path = "settings_window.rs"]
-mod settings_window;
 
 /// Wrapper to make HWND sendable across threads (safe for PostMessage usage)
 #[derive(Clone, Copy)]
@@ -111,7 +109,6 @@ struct AppState {
     /// Last snapshot written to (or restored from) disk, to limit rewrites.
     persisted: [Option<quota_cache::Snapshot>; 3],
     claude_desktop_sign_in: bool,
-    settings_theme: SettingsTheme,
     /// Antigravity quota group shown (`None` = Auto).
     antigravity_quota_group: Option<String>,
     recovery_gate: recovery_events::RecoveryGate,
@@ -136,9 +133,6 @@ struct AppState {
     tray_offset: i32,
     manual_position: bool,
     dragging: bool,
-    /// Left button is down on the widget; becomes `dragging` once the pointer
-    /// passes the system drag threshold, so a plain click never moves it.
-    drag_pressed: bool,
     drag_start_mouse_x: i32,
     drag_start_client_x: i32,
     drag_start_offset: i32,
@@ -176,12 +170,9 @@ const IDM_FREQ_5MIN: u16 = 11;
 const IDM_FREQ_15MIN: u16 = 12;
 const IDM_FREQ_1HOUR: u16 = 13;
 const IDM_START_WITH_WINDOWS: u16 = 20;
-const IDM_SETTINGS: u16 = 21;
-const IDM_THEME_SYSTEM: u16 = 122;
-const IDM_THEME_LIGHT: u16 = 123;
-const IDM_THEME_DARK: u16 = 124;
 const IDM_RESET_POSITION: u16 = 30;
 const IDM_VERSION_ACTION: u16 = 31;
+const IDM_SHOW_DRAG_HANDLE: u16 = 32;
 const IDM_LANG_SYSTEM: u16 = 40;
 const IDM_LANG_ENGLISH: u16 = 41;
 const IDM_LANG_DUTCH: u16 = 42;
@@ -219,7 +210,6 @@ const IDM_CREDIT_VALUE_CREDITS: u16 = 91;
 const IDM_CREDIT_VALUE_USD: u16 = 92;
 const IDM_ENABLE_CODEX_MCP: u16 = 93;
 const IDM_OPEN_LOG_FILE: u16 = 94;
-const IDM_STATUS_DETAILS: u16 = 95;
 // Appearance (upstream #7 layout) and colours (this fork).
 const IDM_PROFILE_SOLID_DARK: u16 = 100;
 const IDM_PROFILE_TASKBAR_BLEND: u16 = 101;
@@ -238,8 +228,6 @@ const IDM_COLOR_CODEX: u16 = 113;
 const IDM_COLOR_ANTIGRAVITY: u16 = 114;
 const IDM_CLAUDE_DESKTOP_SIGN_IN: u16 = 115;
 const IDM_PROVIDER_ICONS: u16 = 116;
-const IDM_RESET_COUNTDOWN: u16 = 117;
-const IDM_RESET_CLOCK: u16 = 118;
 /// Antigravity quota submenu: Auto, then one item per reported group.
 const IDM_ANTIGRAVITY_GROUP_AUTO: u16 = 130;
 const IDM_ANTIGRAVITY_GROUP_FIRST: u16 = 131;
@@ -547,12 +535,6 @@ struct SettingsFile {
     /// Antigravity quota group to show, as Antigravity names it; absent = Auto.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     antigravity_quota_group: Option<String>,
-    /// Which acquisition routes may run. Official, model-free routes are on;
-    /// unverified and direct-credential routes stay off until enabled here.
-    #[serde(default)]
-    route_policy: crate::route_policy::RoutePolicy,
-    #[serde(default)]
-    settings_theme: SettingsTheme,
 }
 
 /// Off unless chosen: new installations never read Claude Desktop's credential
@@ -592,8 +574,6 @@ impl Default for SettingsFile {
             notified_quota_windows: Vec::new(),
             use_claude_desktop_sign_in: default_claude_desktop_sign_in(),
             antigravity_quota_group: None,
-            route_policy: Default::default(),
-            settings_theme: SettingsTheme::default(),
         }
     }
 }
@@ -659,27 +639,6 @@ enum BarThickness {
     Slim,
 }
 
-/// Light/dark theme of the settings window and menus.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum SettingsTheme {
-    #[default]
-    System,
-    Light,
-    Dark,
-}
-
-/// How reset times are shown beside each quota row. `Clock` uses the local
-/// reset time: the 5-hour row shows only the time (03:20), the weekly row
-/// only the date (12/07). Same setting values as upstream v1.11.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-enum ResetTimeDisplay {
-    #[default]
-    Countdown,
-    Clock,
-}
-
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum FontSize {
@@ -730,7 +689,6 @@ struct Appearance {
     show_provider_icons: bool,
     #[serde(skip_serializing_if = "provider_colors_are_default")]
     provider_colors: ProviderColors,
-    reset_time_display: ResetTimeDisplay,
 }
 
 impl Default for Appearance {
@@ -742,7 +700,6 @@ impl Default for Appearance {
             font_size: FontSize::default(),
             show_provider_icons: true,
             provider_colors: ProviderColors::default(),
-            reset_time_display: ResetTimeDisplay::default(),
         }
     }
 }
@@ -767,11 +724,9 @@ impl Appearance {
             font_size: FontSize::Large,
             show_provider_icons: self.show_provider_icons,
             provider_colors: self.provider_colors.clone(),
-            reset_time_display: self.reset_time_display,
         }
     }
 
-    #[cfg(test)]
     fn is_solid_dark_profile(&self) -> bool {
         self.palette == Palette::HighContrastDark
             && self.bar_style == BarStyle::Continuous
@@ -790,7 +745,6 @@ impl Appearance {
         }
     }
 
-    #[cfg(test)]
     fn is_taskbar_blend_profile(&self) -> bool {
         *self == self.with_taskbar_blend_profile()
     }
@@ -1201,100 +1155,18 @@ fn load_settings_from_paths(
     legacy_path: &std::path::Path,
 ) -> (SettingsFile, SettingsSource) {
     if let Ok(content) = std::fs::read_to_string(current_path) {
-        if let Some(settings) = parse_settings_leniently(&content) {
+        if let Ok(settings) = serde_json::from_str(&content) {
             return (settings, SettingsSource::Current);
         }
     }
 
     if let Ok(content) = std::fs::read_to_string(legacy_path) {
-        if let Some(settings) = parse_settings_leniently(&content) {
+        if let Ok(settings) = serde_json::from_str(&content) {
             return (settings, SettingsSource::Legacy);
         }
     }
 
     (SettingsFile::default(), SettingsSource::Defaults)
-}
-
-/// Parse settings, keeping every field that is valid even when others are
-/// not. A file written by another build (for example upstream v1.11, which
-/// shares this path) must not reset every preference because one value is
-/// unknown here. Known upstream names are mapped first.
-fn parse_settings_leniently(content: &str) -> Option<SettingsFile> {
-    if let Ok(settings) = serde_json::from_str::<SettingsFile>(content) {
-        return Some(settings);
-    }
-    let serde_json::Value::Object(mut raw) = serde_json::from_str(content).ok()? else {
-        return None;
-    };
-    migrate_upstream_setting_names(&mut raw);
-    let mut kept = serde_json::Map::new();
-    for (key, value) in raw {
-        let value = if key == "appearance" {
-            match value {
-                serde_json::Value::Object(fields) => {
-                    serde_json::Value::Object(lenient_appearance(fields))
-                }
-                _ => continue,
-            }
-        } else {
-            value
-        };
-        let probe =
-            serde_json::Value::Object(serde_json::Map::from_iter([(key.clone(), value.clone())]));
-        if serde_json::from_value::<SettingsFile>(probe).is_ok() {
-            kept.insert(key, value);
-        } else {
-            diagnose::log(format!(
-                "settings field ignored (unsupported value) key={key}"
-            ));
-        }
-    }
-    serde_json::from_value(serde_json::Value::Object(kept)).ok()
-}
-
-fn lenient_appearance(
-    mut fields: serde_json::Map<String, serde_json::Value>,
-) -> serde_json::Map<String, serde_json::Value> {
-    // upstream v1.11: `hide_provider_logos` is the inverse of ours
-    if let Some(hide) = fields
-        .remove("hide_provider_logos")
-        .and_then(|v| v.as_bool())
-    {
-        fields
-            .entry("show_provider_icons")
-            .or_insert(serde_json::json!(!hide));
-    }
-    fields
-        .into_iter()
-        .filter_map(|(key, value)| {
-            // upstream v1.11 names its slim bars "thin"
-            let value = match (key.as_str(), value.as_str()) {
-                ("bar_thickness", Some("thin")) => serde_json::json!("slim"),
-                _ => value,
-            };
-            let probe = serde_json::Value::Object(serde_json::Map::from_iter([(
-                key.clone(),
-                value.clone(),
-            )]));
-            serde_json::from_value::<Appearance>(probe)
-                .is_ok()
-                .then_some((key, value))
-        })
-        .collect()
-}
-
-fn migrate_upstream_setting_names(raw: &mut serde_json::Map<String, serde_json::Value>) {
-    for (upstream, ours) in [
-        ("quota_display_mode", "usage_display"),
-        ("adaptive_refresh", "adaptive_polling"),
-        ("mcp_server_enabled", "enable_codex_mcp"),
-    ] {
-        if !raw.contains_key(ours) {
-            if let Some(value) = raw.remove(upstream) {
-                raw.insert(ours.to_string(), value);
-            }
-        }
-    }
 }
 
 fn start_mcp_if_enabled(
@@ -1308,8 +1180,6 @@ fn start_mcp_if_enabled(
 }
 
 fn normalize_settings(mut settings: SettingsFile) -> SettingsFile {
-    // The widget is moved by dragging it anywhere; the old grip is retired.
-    settings.show_drag_handle = false;
     if !settings.show_claude_code && !settings.show_codex && !settings.show_antigravity {
         settings.show_codex = true;
     }
@@ -1379,10 +1249,9 @@ fn save_settings(settings: &SettingsFile) {
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
-    let saved = serde_json::to_string_pretty(settings)
-        .ok()
-        .is_some_and(|json| std::fs::write(path, json).is_ok());
-    settings_window::note_save_result(saved);
+    if let Ok(json) = serde_json::to_string_pretty(settings) {
+        let _ = std::fs::write(path, json);
+    }
 }
 
 fn save_state_settings() {
@@ -1419,8 +1288,6 @@ fn save_state_settings() {
             notified_quota_windows: s.notified_quota_windows.iter().cloned().collect(),
             use_claude_desktop_sign_in: s.claude_desktop_sign_in,
             antigravity_quota_group: s.antigravity_quota_group.clone(),
-            route_policy: crate::route_policy::policy(),
-            settings_theme: s.settings_theme,
         });
     }
 }
@@ -1473,6 +1340,20 @@ fn service_tooltip_with_credit(
         parts.push(format!("{label} {value}"));
     }
     format!("{service}: {}", parts.join(" | "))
+}
+
+fn claude_code_menu_label(
+    strings: Strings,
+    language: LanguageId,
+    claude_code_available: bool,
+) -> String {
+    if claude_code_available {
+        strings.claude_code_model.to_string()
+    } else if language == LanguageId::SimplifiedChinese {
+        "Claude Code（需登录 CLI）".to_string()
+    } else {
+        "Claude Code (CLI login required)".to_string()
+    }
 }
 
 struct QuotaAlert {
@@ -2178,42 +2059,19 @@ fn refresh_usage_texts(state: &mut AppState) {
     let strings = state.language.strings();
     let is_simplified_chinese = state.language == LanguageId::SimplifiedChinese;
     let directions = state.usage_display.directions();
-    let clock = state.appearance.reset_time_display == ResetTimeDisplay::Clock;
-    let fmt_line = |section: &crate::models::UsageSection,
-                    strings: Strings,
-                    zh: bool,
-                    remaining: bool,
-                    window: poller::UsageWindowKind| {
-        if clock {
-            poller::format_clock_line(section, remaining, window)
-        } else {
-            poller::format_line(section, strings, zh, remaining, window)
-        }
-    };
-    let fmt_codex_line = |section: &crate::models::UsageSection,
-                          strings: Strings,
-                          zh: bool,
-                          remaining: bool,
-                          window: poller::UsageWindowKind| {
-        if clock {
-            poller::format_clock_line(section, remaining, window)
-        } else {
-            poller::format_codex_line(section, strings, zh, remaining, window)
-        }
-    };
     let Some(data) = state.data.as_ref() else {
         return;
     };
 
     if let Some(claude_code) = data.claude_code.as_ref() {
-        state.session_text = fmt_line(
+        state.session_text = poller::format_line(
             &claude_code.session,
             strings,
             is_simplified_chinese,
             directions.claude,
             poller::UsageWindowKind::Session,
         );
-        state.weekly_text = fmt_line(
+        state.weekly_text = poller::format_line(
             &claude_code.weekly,
             strings,
             is_simplified_chinese,
@@ -2232,14 +2090,14 @@ fn refresh_usage_texts(state: &mut AppState) {
             .as_ref()
             .map(|balance| format_credit_value(balance, state.credit_value_mode))
             .unwrap_or_default();
-        state.codex_session_text = fmt_codex_line(
+        state.codex_session_text = poller::format_codex_line(
             &codex.session,
             strings,
             is_simplified_chinese,
             directions.codex,
             poller::UsageWindowKind::Session,
         );
-        state.codex_weekly_text = fmt_line(
+        state.codex_weekly_text = poller::format_line(
             &codex.weekly,
             strings,
             is_simplified_chinese,
@@ -2256,7 +2114,7 @@ fn refresh_usage_texts(state: &mut AppState) {
     }
 
     if let Some(antigravity) = data.antigravity.as_ref() {
-        state.antigravity_session_text = fmt_line(
+        state.antigravity_session_text = poller::format_line(
             &antigravity.session,
             strings,
             is_simplified_chinese,
@@ -2267,7 +2125,7 @@ fn refresh_usage_texts(state: &mut AppState) {
             if antigravity.weekly.resets_at.is_none() && antigravity.weekly.percentage == 0.0 {
                 "--".to_string()
             } else {
-                fmt_line(
+                poller::format_line(
                     &antigravity.weekly,
                     strings,
                     is_simplified_chinese,
@@ -2488,12 +2346,6 @@ fn restore_snapshots() {
         ));
         state.provider_health[id].restore(scope, snapshot.updated_at);
         state.data_sources[id] = poller::DataSource::Restored;
-        crate::route_policy::record_provider_view(
-            id,
-            source.name(),
-            Some(snapshot.updated_at),
-            None,
-        );
         state.persisted[id] = persisted;
         codex_mcp::publish_observation(
             id,
@@ -2597,6 +2449,18 @@ fn update_language_change() -> bool {
 
     apply_language_to_state(app_state, None);
     true
+}
+
+fn version_action_label(strings: Strings, status: &UpdateStatus) -> String {
+    match status {
+        UpdateStatus::Idle => strings.check_for_updates.to_string(),
+        UpdateStatus::Checking => strings.checking_for_updates.to_string(),
+        UpdateStatus::Applying => strings.applying_update.to_string(),
+        UpdateStatus::UpToDate => strings.up_to_date_short.to_string(),
+        UpdateStatus::Available(release) => {
+            format!("{} v{}", strings.update_to, release.latest_version)
+        }
+    }
 }
 
 fn begin_update_check(hwnd: HWND, interactive: bool) {
@@ -3025,6 +2889,32 @@ fn drag_handle_reserved_width(show_drag_handle: bool) -> i32 {
         sc(DRAG_HANDLE_HIT_W)
     } else {
         0
+    }
+}
+
+fn is_drag_handle_point(show_drag_handle: bool, client_x: i32, client_y: i32) -> bool {
+    if !show_drag_handle {
+        return false;
+    }
+    let divider_h = sc(25);
+    let divider_top = (current_widget_height() - divider_h) / 2;
+    client_x >= 0
+        && client_x < sc(DRAG_HANDLE_HIT_W)
+        && client_y >= divider_top
+        && client_y < divider_top + divider_h
+}
+
+fn cursor_is_on_drag_handle(hwnd: HWND) -> bool {
+    let show_drag_handle = {
+        let state = lock_state();
+        state.as_ref().map(|s| s.show_drag_handle).unwrap_or(false)
+    };
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() || !ScreenToClient(hwnd, &mut pt).as_bool() {
+            return false;
+        }
+        is_drag_handle_point(show_drag_handle, pt.x, pt.y)
     }
 }
 
@@ -3462,106 +3352,6 @@ fn total_widget_width_for(
         + sc(RIGHT_MARGIN)
 }
 
-/// Sample used percentages for the settings preview (upstream's values):
-/// rows are 5h / 7d, columns Claude / Codex / Antigravity.
-const PREVIEW_USED: [[f64; 3]; 2] = [[26.0, 62.0, 82.0], [11.0, 52.0, 83.0]];
-
-fn settings_preview_texts(appearance: &Appearance) -> [[String; 3]; 2] {
-    std::array::from_fn(|row| {
-        std::array::from_fn(|column| {
-            let remaining = poller::remaining_percentage(PREVIEW_USED[row][column]);
-            let reset = match (appearance.reset_time_display, row) {
-                (ResetTimeDisplay::Clock, 0) => format!("{}:04", 20 + column),
-                (ResetTimeDisplay::Clock, _) => format!("11/{}", 28 + column),
-                (ResetTimeDisplay::Countdown, 0) => format!("{}h{:02}m", column + 1, 4),
-                (ResetTimeDisplay::Countdown, _) => format!("{}d{:02}h", column + 2, 4),
-            };
-            format!("{} {reset}", poller::format_percent(remaining))
-        })
-    })
-}
-
-/// Width of the settings preview sample with all three services shown.
-fn settings_preview_width(appearance: &Appearance, language: LanguageId) -> i32 {
-    let texts = settings_preview_texts(appearance);
-    let quota_texts = quota_texts_for_values(
-        true,
-        true,
-        true,
-        true,
-        true,
-        &texts[0][0],
-        &texts[1][0],
-        &texts[0][1],
-        &texts[1][1],
-        &texts[0][2],
-        &texts[1][2],
-    );
-    let widths = quota_text_widths_for(language, &quota_texts, 3);
-    total_widget_width_for(
-        3,
-        language,
-        false,
-        false,
-        CreditValueMode::Credits,
-        "",
-        &widths,
-    )
-}
-
-/// Paint the settings window's Appearance preview with the same renderer as
-/// the taskbar widget, using fixed sample values.
-fn paint_settings_preview(
-    dc: HDC,
-    width: i32,
-    height: i32,
-    appearance: &Appearance,
-    bar_color: Option<&str>,
-    system_dark: bool,
-    language: LanguageId,
-) {
-    let texts = settings_preview_texts(appearance);
-    let (bg, text_color, track) = appearance_colors(appearance, system_dark);
-    let mut hover = Vec::new();
-    paint_content(
-        dc,
-        width,
-        height,
-        system_dark,
-        &bg,
-        &text_color,
-        appearance,
-        bar_color,
-        &track,
-        language,
-        language.strings(),
-        PREVIEW_USED[0][0],
-        &texts[0][0],
-        PREVIEW_USED[1][0],
-        &texts[1][0],
-        PREVIEW_USED[0][1],
-        &texts[0][1],
-        PREVIEW_USED[1][1],
-        &texts[1][1],
-        PREVIEW_USED[0][2],
-        &texts[0][2],
-        PREVIEW_USED[1][2],
-        &texts[1][2],
-        true,
-        true,
-        true,
-        true,
-        true,
-        false,
-        DisplayDirections::uniform(true),
-        false,
-        CreditPosition::Left,
-        CreditValueMode::Credits,
-        "",
-        &mut hover,
-    );
-}
-
 fn total_widget_width_for_state(state: &AppState) -> i32 {
     let quota_texts = quota_texts_for_state(state);
     let active_models = active_model_count(
@@ -3751,8 +3541,6 @@ fn apply_appearance_command(state: &mut AppState, id: u16) {
         IDM_BAR_SLIM => appearance.bar_thickness = BarThickness::Slim,
         IDM_FONT_STANDARD => appearance.font_size = FontSize::Standard,
         IDM_FONT_LARGE => appearance.font_size = FontSize::Large,
-        IDM_RESET_COUNTDOWN => appearance.reset_time_display = ResetTimeDisplay::Countdown,
-        IDM_RESET_CLOCK => appearance.reset_time_display = ResetTimeDisplay::Clock,
         IDM_PROVIDER_ICONS => appearance.show_provider_icons = !appearance.show_provider_icons,
         IDM_COLORS_DEFAULT => {
             appearance.provider_colors = ProviderColors::default();
@@ -3764,6 +3552,16 @@ fn apply_appearance_command(state: &mut AppState, id: u16) {
         }
         _ => {}
     }
+}
+
+unsafe fn append_menu_choice(menu: HMENU, id: u16, checked: bool, label: &str) {
+    let label = native_interop::wide_str(label);
+    let flags = if checked {
+        MF_CHECKED
+    } else {
+        MENU_ITEM_FLAGS(0)
+    };
+    let _ = AppendMenuW(menu, flags, id as usize, PCWSTR::from_raw(label.as_ptr()));
 }
 
 /// Groups offered in the Antigravity quota menu: those Antigravity reported
@@ -3781,46 +3579,59 @@ fn antigravity_group_choices(current: Option<&str>) -> Vec<String> {
     groups
 }
 
-/// Show `group` (None = Auto) for Antigravity; shared by the menu and the
-/// settings window.
-fn select_antigravity_group(hwnd: HWND, group: Option<String>) {
+unsafe fn append_antigravity_group_menu(models_menu: HMENU, language: LanguageId) {
+    let chinese = language == LanguageId::SimplifiedChinese;
     let current = lock_state()
         .as_ref()
         .and_then(|s| s.antigravity_quota_group.clone());
-    if group == current {
+    let Ok(menu) = CreatePopupMenu() else {
         return;
+    };
+    append_menu_choice(
+        menu,
+        IDM_ANTIGRAVITY_GROUP_AUTO,
+        current.is_none(),
+        if chinese {
+            "自动（Gemini 模型优先）"
+        } else {
+            "Auto (Gemini Models first)"
+        },
+    );
+    let groups = antigravity_group_choices(current.as_deref());
+    if !groups.is_empty() {
+        let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
     }
-    diagnose::log(format!(
-        "Antigravity quota group set to {}",
-        group.as_deref().unwrap_or("Auto")
-    ));
-    poller::set_antigravity_quota_group(group.clone());
-    if let Some(s) = lock_state().as_mut() {
-        s.antigravity_quota_group = group;
+    for (index, group) in groups.iter().enumerate() {
+        let checked = current
+            .as_deref()
+            .is_some_and(|current| current.eq_ignore_ascii_case(group));
+        // `&` would otherwise become a menu mnemonic.
+        append_menu_choice(
+            menu,
+            IDM_ANTIGRAVITY_GROUP_FIRST + index as u16,
+            checked,
+            &group.replace('&', "&&"),
+        );
     }
-    save_state_settings();
-    spawn_poll(
-        SendHwnd::from_hwnd(hwnd),
-        PollTrigger::AntigravityGroupChange,
+    append_submenu(
+        models_menu,
+        menu,
+        if chinese {
+            "Antigravity 配额"
+        } else {
+            "Antigravity quota"
+        },
     );
 }
 
-/// Move the widget to the taskbar `target` (settings window display choice).
-fn select_settings_display(hwnd: HWND, target: HWND) {
-    let Some(index) = native_interop::find_taskbars()
-        .iter()
-        .position(|taskbar| taskbar.hwnd == target)
-    else {
-        return;
-    };
-    if let Some(s) = lock_state().as_mut() {
-        s.tray_offset = 0;
-    }
-    if attach_to_taskbar(hwnd, index, true) {
-        save_state_settings();
-        position_at_taskbar();
-        render_layered();
-    }
+unsafe fn append_submenu(parent: HMENU, child: HMENU, label: &str) {
+    let label = native_interop::wide_str(label);
+    let _ = AppendMenuW(
+        parent,
+        MF_POPUP,
+        child.0 as usize,
+        PCWSTR::from_raw(label.as_ptr()),
+    );
 }
 
 fn claude_usage_text_color(is_dark: bool) -> Color {
@@ -3867,9 +3678,6 @@ pub fn run() {
                             return;
                         }
                     } else {
-                        if open_settings_requested() {
-                            open_settings_in_running_instance();
-                        }
                         diagnose::log("startup aborted: another instance is already running");
                         return;
                     }
@@ -3915,8 +3723,6 @@ pub fn run() {
 
         let claude_code_available = poller::claude_code_credentials_available();
         let settings = load_settings(claude_code_available);
-        crate::route_policy::set_policy(settings.route_policy);
-        settings_window::apply_menu_theme(settings.settings_theme);
         poller::set_claude_desktop_sign_in(settings.use_claude_desktop_sign_in);
         poller::set_antigravity_quota_group(settings.antigravity_quota_group.clone());
         set_widget_font(&settings.appearance);
@@ -4030,7 +3836,6 @@ pub fn run() {
                 data_sources: Default::default(),
                 persisted: Default::default(),
                 claude_desktop_sign_in: settings.use_claude_desktop_sign_in,
-                settings_theme: settings.settings_theme,
                 antigravity_quota_group: settings.antigravity_quota_group.clone(),
                 recovery_gate: Default::default(),
                 recovery_watch: None,
@@ -4050,7 +3855,6 @@ pub fn run() {
                 tray_offset: settings.tray_offset,
                 manual_position,
                 dragging: false,
-                drag_pressed: false,
                 drag_start_mouse_x: 0,
                 drag_start_client_x: 0,
                 drag_start_offset: 0,
@@ -4104,9 +3908,6 @@ pub fn run() {
             let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
         }
         diagnose::log("window shown");
-        if open_settings_requested() {
-            let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(IDM_SETTINGS as usize), LPARAM(0));
-        }
 
         // Initial render via UpdateLayeredWindow (for embedded) or InvalidateRect (fallback)
         render_layered();
@@ -4149,12 +3950,9 @@ pub fn run() {
         // Message loop
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
-            if !settings_window::handle_dialog_message(&msg) {
-                let _ = TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
-        settings_window::close();
         codex_mcp::stop();
     }
 }
@@ -5266,32 +5064,22 @@ fn apply_provider_poll(hwnd: HWND, id: usize, generation: u64, result: poller::P
                 persist = Some((scope, snapshot));
             }
         } else if let Some((data, fetched_at)) = result.stale_fallback.clone() {
-            // The request failed, but an official local source (statusLine,
-            // Claude Code cache, Codex session log) holds newer values for
-            // this account: show them, still marked stale.
+            // The request failed, but Claude Code itself fetched newer
+            // official values for this account: show them, still marked stale.
             if state.provider_health[id].adopt_observation(fetched_at) {
                 diagnose::log(format!(
-                    "{} showing newer local reading source={} age_s={} while live routes are unavailable",
-                    poller::provider_name(id),
-                    result.fallback_source.name(),
+                    "Claude showing Claude Code's newer cached reading age_s={} while the sign-in is unavailable",
                     SystemTime::now()
                         .duration_since(fetched_at)
                         .unwrap_or_default()
                         .as_secs()
                 ));
-                state.data_sources[id] = result.fallback_source;
+                state.data_sources[id] = poller::DataSource::ClaudeCodeCache;
                 *provider_usage_mut(state.data.get_or_insert_with(Default::default), id) =
                     Some(data.clone());
                 adopted_fallback = Some((data, fetched_at));
             }
         }
-
-        crate::route_policy::record_provider_view(
-            id,
-            state.data_sources[id].name(),
-            state.provider_health[id].updated_at(),
-            result.error,
-        );
 
         if fresh.is_some() && !reset_poll_pending(state, SystemTime::now()).contains(&true) {
             unsafe {
@@ -5414,7 +5202,13 @@ fn apply_provider_poll(hwnd: HWND, id: usize, generation: u64, result: poller::P
         if let Some(data) = fresh {
             codex_mcp::publish_observation(id, data, observed_at, result.source, true);
         } else if let Some((data, fetched_at)) = adopted_fallback {
-            codex_mcp::publish_observation(id, data, fetched_at, result.fallback_source, false);
+            codex_mcp::publish_observation(
+                id,
+                data,
+                fetched_at,
+                poller::DataSource::ClaudeCodeCache,
+                false,
+            );
         }
     }
 
@@ -5781,28 +5575,6 @@ unsafe extern "system" fn on_tray_location_changed(
 }
 
 /// Main window procedure
-/// `codex-usage.exe --settings`: open the settings window.
-fn open_settings_requested() -> bool {
-    std::env::args().any(|arg| arg == "--settings")
-}
-
-/// Ask the instance that already runs to open its settings window. The widget
-/// is usually a child of a taskbar, so taskbars are searched before
-/// top-level windows.
-fn open_settings_in_running_instance() {
-    let widget = native_interop::find_taskbars()
-        .iter()
-        .find_map(|taskbar| native_interop::find_child_window(taskbar.hwnd, "CodexUsage"))
-        .or_else(|| native_interop::find_child_window(HWND::default(), "CodexUsage"));
-    match widget {
-        Some(hwnd) => unsafe {
-            let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(IDM_SETTINGS as usize), LPARAM(0));
-            diagnose::log("asked the running instance to open its settings window");
-        },
-        None => diagnose::log("running instance window not found for --settings"),
-    }
-}
-
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -5918,7 +5690,6 @@ unsafe extern "system" fn wnd_proc(
                                     }
                                 }
                             }
-                            crate::route_policy::credentials_changed(CODEX);
                             diagnose::log("Codex credential change detected during auth recovery; retrying immediately");
                             spawn_poll(
                                 SendHwnd::from_hwnd(hwnd),
@@ -5991,6 +5762,11 @@ unsafe extern "system" fn wnd_proc(
                 SetCursor(cursor);
                 return LRESULT(1);
             }
+            if cursor_is_on_drag_handle(hwnd) {
+                let cursor = LoadCursorW(HINSTANCE::default(), IDC_SIZEWE).unwrap_or_default();
+                SetCursor(cursor);
+                return LRESULT(1);
+            }
             DefWindowProcW(hwnd, msg, wparam, lparam)
         }
         _ if msg == WM_MOUSELEAVE_MSG => {
@@ -6000,64 +5776,43 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONDOWN => {
             dismiss_hover_popup();
             let client_x = (lparam.0 & 0xFFFF) as i16 as i32;
+            let client_y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let show_drag_handle = {
+                let state = lock_state();
+                state.as_ref().map(|s| s.show_drag_handle).unwrap_or(false)
+            };
+            if !is_drag_handle_point(show_drag_handle, client_x, client_y) {
+                return LRESULT(0);
+            }
+
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            {
-                let mut state = lock_state();
-                if let Some(s) = state.as_mut() {
-                    s.drag_pressed = true;
-                    s.dragging = false;
-                    diagnose::log_verbose(format!("widget press client_x={client_x}"));
-                    s.drag_start_mouse_x = pt.x;
-                    s.drag_start_client_x = client_x;
+            let mut state = lock_state();
+            if let Some(s) = state.as_mut() {
+                // Start from the applied position, which may differ from a
+                // saved offset the current taskbar cannot hold.
+                if let (Some(taskbar), Some(rect)) =
+                    (s.taskbar_hwnd, native_interop::get_window_rect_safe(hwnd))
+                {
+                    if let Some(taskbar_rect) = native_interop::get_taskbar_rect(taskbar) {
+                        s.tray_offset =
+                            (tray_left_for_taskbar(taskbar, taskbar_rect) - rect.right).max(0);
+                    }
                 }
+                s.manual_position = true;
+                s.dragging = true;
+                s.drag_start_mouse_x = pt.x;
+                s.drag_start_client_x = client_x;
+                s.drag_start_offset = s.tray_offset;
             }
             SetCapture(hwnd);
             LRESULT(0)
         }
         WM_MOUSEMOVE => {
-            let mut drag_started = false;
             let is_dragging = {
-                let mut pt = POINT::default();
-                let _ = GetCursorPos(&mut pt);
-                let threshold = GetSystemMetrics(SM_CXDRAG).max(1);
-                let mut state = lock_state();
-                match state.as_mut() {
-                    Some(s) if s.drag_pressed && !s.dragging => {
-                        if (pt.x - s.drag_start_mouse_x).abs() >= threshold {
-                            // Start from the applied position, which may differ
-                            // from a saved offset the current taskbar cannot hold.
-                            if let (Some(taskbar), Some(rect)) =
-                                (s.taskbar_hwnd, native_interop::get_window_rect_safe(hwnd))
-                            {
-                                if let Some(taskbar_rect) =
-                                    native_interop::get_taskbar_rect(taskbar)
-                                {
-                                    s.tray_offset = (tray_left_for_taskbar(taskbar, taskbar_rect)
-                                        - rect.right)
-                                        .max(0);
-                                }
-                            }
-                            s.manual_position = true;
-                            s.dragging = true;
-                            s.drag_start_offset = s.tray_offset;
-                            diagnose::log(format!("widget drag started offset={}", s.tray_offset));
-                            drag_started = true;
-                        }
-                        s.dragging
-                    }
-                    Some(s) => s.dragging,
-                    None => false,
-                }
+                let state = lock_state();
+                state.as_ref().map(|s| s.dragging).unwrap_or(false)
             };
-            if drag_started {
-                // Outside the state lock: dismissing takes it again.
-                dismiss_hover_popup();
-            }
-            if is_dragging {
-                let cursor = LoadCursorW(HINSTANCE::default(), IDC_SIZEWE).unwrap_or_default();
-                SetCursor(cursor);
-            }
             if !is_dragging {
                 let point = POINT {
                     x: (lparam.0 & 0xFFFF) as u16 as i16 as i32,
@@ -6134,12 +5889,9 @@ unsafe extern "system" fn wnd_proc(
         WM_LBUTTONUP => {
             let mut pt = POINT::default();
             let _ = GetCursorPos(&mut pt);
-            let mut click_only = false;
             let drag_result = {
                 let mut state = lock_state();
                 if let Some(s) = state.as_mut() {
-                    let was_pressed = std::mem::take(&mut s.drag_pressed);
-                    click_only = was_pressed && !s.dragging;
                     if s.dragging {
                         s.dragging = false;
                         Some((s.taskbar_hwnd, s.drag_start_client_x))
@@ -6150,11 +5902,7 @@ unsafe extern "system" fn wnd_proc(
                     None
                 }
             };
-            if click_only {
-                let _ = ReleaseCapture();
-            }
             if let Some((current_taskbar, drag_start_client_x)) = drag_result {
-                diagnose::log("widget drag finished");
                 let _ = ReleaseCapture();
                 if let Some((target_index, target_taskbar)) = taskbar_at_point(pt) {
                     if current_taskbar != Some(target_taskbar.hwnd) {
@@ -6240,6 +5988,17 @@ unsafe extern "system" fn wnd_proc(
                     save_state_settings();
                     position_at_taskbar();
                 }
+                IDM_SHOW_DRAG_HANDLE => {
+                    {
+                        let mut state = lock_state();
+                        if let Some(s) = state.as_mut() {
+                            s.show_drag_handle = !s.show_drag_handle;
+                        }
+                    }
+                    save_state_settings();
+                    position_at_taskbar();
+                    render_layered();
+                }
                 IDM_ENABLE_CODEX_MCP => {
                     let enabled = {
                         let mut state = lock_state();
@@ -6259,29 +6018,6 @@ unsafe extern "system" fn wnd_proc(
                     }
                 }
                 IDM_OPEN_LOG_FILE => open_log_file(hwnd),
-                IDM_SETTINGS => settings_window::show(hwnd),
-                IDM_THEME_SYSTEM | IDM_THEME_LIGHT | IDM_THEME_DARK => {
-                    let theme = match id {
-                        IDM_THEME_LIGHT => SettingsTheme::Light,
-                        IDM_THEME_DARK => SettingsTheme::Dark,
-                        _ => SettingsTheme::System,
-                    };
-                    if let Some(s) = lock_state().as_mut() {
-                        s.settings_theme = theme;
-                    }
-                    settings_window::apply_menu_theme(theme);
-                    save_state_settings();
-                }
-                IDM_STATUS_DETAILS => {
-                    let (title, enabled) = {
-                        let state = lock_state();
-                        state.as_ref().map_or(("Codex Usage", [false; 3]), |s| {
-                            (s.language.strings().status_details, enabled_providers(s))
-                        })
-                    };
-                    let text = crate::route_policy::status_text(enabled);
-                    show_info_message(hwnd, title.trim_end_matches('…'), &text);
-                }
                 IDM_START_WITH_WINDOWS => {
                     set_startup_enabled(!is_startup_enabled());
                 }
@@ -6409,8 +6145,20 @@ unsafe extern "system" fn wnd_proc(
                             .get(usize::from(id - IDM_ANTIGRAVITY_GROUP_FIRST))
                             .map(|group| Some(group.clone()))
                     };
-                    if let Some(choice) = choice {
-                        select_antigravity_group(hwnd, choice);
+                    if let Some(choice) = choice.filter(|choice| *choice != current) {
+                        diagnose::log(format!(
+                            "Antigravity quota group set to {} (menu)",
+                            choice.as_deref().unwrap_or("Auto")
+                        ));
+                        poller::set_antigravity_quota_group(choice.clone());
+                        if let Some(s) = lock_state().as_mut() {
+                            s.antigravity_quota_group = choice;
+                        }
+                        save_state_settings();
+                        spawn_poll(
+                            SendHwnd::from_hwnd(hwnd),
+                            PollTrigger::AntigravityGroupChange,
+                        );
                     }
                 }
                 IDM_CLAUDE_DESKTOP_SIGN_IN => {
@@ -6424,11 +6172,6 @@ unsafe extern "system" fn wnd_proc(
                             s.claude_desktop_sign_in = enable;
                         }
                         poller::set_claude_desktop_sign_in(enable);
-                        // The menu's consent dialog is the owner's explicit
-                        // opt-in for this direct-credential route.
-                        let mut policy = crate::route_policy::policy();
-                        policy.claude_desktop_token = enable;
-                        crate::route_policy::set_policy(policy);
                         diagnose::log(format!(
                             "Claude Desktop sign-in fallback enabled={enable} (menu)"
                         ));
@@ -6446,15 +6189,12 @@ unsafe extern "system" fn wnd_proc(
                 | IDM_BAR_SLIM
                 | IDM_FONT_STANDARD
                 | IDM_FONT_LARGE
-                | IDM_RESET_COUNTDOWN
-                | IDM_RESET_CLOCK
                 | IDM_PROVIDER_ICONS
                 | IDM_COLORS_DEFAULT
                 | IDM_BAR_COLOR_WINDOWS_ACCENT => {
                     if let Some(s) = lock_state().as_mut() {
                         apply_appearance_command(s, id);
                         set_widget_font(&s.appearance);
-                        refresh_usage_texts(s);
                     }
                     save_state_settings();
                     position_at_taskbar();
@@ -6815,40 +6555,843 @@ fn open_log_file(hwnd: HWND) {
     }
 }
 
-/// The right-click menu: Refresh, Settings…, Show widget and Exit. Every
-/// other option lives in the settings window.
 fn show_context_menu(hwnd: HWND) {
-    let (strings, widget_visible, appearance) = {
-        let state = lock_state();
-        match state.as_ref() {
-            Some(s) => (s.language.strings(), s.widget_visible, s.appearance.clone()),
-            None => (LanguageId::English.strings(), true, Appearance::default()),
-        }
-    };
     unsafe {
-        let Ok(menu) = CreatePopupMenu() else {
-            return;
+        let (
+            current_interval,
+            adaptive_polling,
+            strings,
+            language,
+            language_override,
+            update_status,
+            widget_visible,
+            show_claude_code,
+            claude_code_available,
+            show_codex,
+            show_antigravity,
+            show_session_window,
+            show_weekly_window,
+            show_drag_handle,
+            usage_display,
+            credit_display,
+            credit_position,
+            credit_value_mode,
+            bar_color,
+            alert_thresholds_percent,
+            enable_codex_mcp,
+            appearance,
+            claude_desktop_sign_in,
+        ) = {
+            let state = lock_state();
+            match state.as_ref() {
+                Some(s) => (
+                    s.poll_interval_ms,
+                    s.adaptive_polling,
+                    s.language.strings(),
+                    s.language,
+                    s.language_override,
+                    s.update_status.clone(),
+                    s.widget_visible,
+                    s.show_claude_code,
+                    s.claude_code_available,
+                    s.show_codex,
+                    s.show_antigravity,
+                    s.show_session_window,
+                    s.show_weekly_window,
+                    s.show_drag_handle,
+                    s.usage_display,
+                    s.credit_display,
+                    s.credit_position,
+                    s.credit_value_mode,
+                    s.bar_color.clone(),
+                    s.alert_thresholds_percent.clone(),
+                    s.enable_codex_mcp,
+                    s.appearance.clone(),
+                    s.claude_desktop_sign_in,
+                ),
+                None => (
+                    POLL_15_MIN,
+                    false,
+                    LanguageId::English.strings(),
+                    LanguageId::English,
+                    None,
+                    UpdateStatus::Idle,
+                    true,
+                    true,
+                    false,
+                    false,
+                    false,
+                    true,
+                    true,
+                    false,
+                    UsageDisplayMode::Remaining,
+                    CreditDisplayMode::Always,
+                    CreditPosition::Left,
+                    CreditValueMode::Credits,
+                    None,
+                    Vec::new(),
+                    false,
+                    Appearance::default(),
+                    false,
+                ),
+            }
         };
-        let settings_label = format!("{}…", strings.settings);
-        for (id, label, flags) in [
-            (1, strings.refresh, MENU_ITEM_FLAGS(0)),
-            (IDM_SETTINGS, settings_label.as_str(), MENU_ITEM_FLAGS(0)),
+
+        let menu = CreatePopupMenu().unwrap();
+
+        let refresh_str = native_interop::wide_str(strings.refresh);
+        let _ = AppendMenuW(
+            menu,
+            MENU_ITEM_FLAGS(0),
+            1,
+            PCWSTR::from_raw(refresh_str.as_ptr()),
+        );
+
+        // Update Frequency submenu
+        let freq_menu = CreatePopupMenu().unwrap();
+        let adaptive_label = native_interop::wide_str(strings.adaptive);
+        let _ = AppendMenuW(
+            freq_menu,
+            if adaptive_polling {
+                MF_CHECKED
+            } else {
+                MENU_ITEM_FLAGS(0)
+            },
+            IDM_FREQ_ADAPTIVE as usize,
+            PCWSTR::from_raw(adaptive_label.as_ptr()),
+        );
+        let freq_items: [(u16, u32, &str); 5] = [
             (
-                tray_icon::IDM_TOGGLE_WIDGET,
-                strings.show_widget,
-                if widget_visible {
-                    MF_CHECKED
+                IDM_FREQ_30SEC,
+                POLL_30_SEC,
+                if language == LanguageId::SimplifiedChinese {
+                    "30秒"
                 } else {
-                    MENU_ITEM_FLAGS(0)
+                    "30 Seconds"
                 },
             ),
-        ] {
-            let text = native_interop::wide_str(label);
-            let _ = AppendMenuW(menu, flags, id as usize, PCWSTR::from_raw(text.as_ptr()));
+            (IDM_FREQ_1MIN, POLL_1_MIN, strings.one_minute),
+            (IDM_FREQ_5MIN, POLL_5_MIN, strings.five_minutes),
+            (IDM_FREQ_15MIN, POLL_15_MIN, strings.fifteen_minutes),
+            (IDM_FREQ_1HOUR, POLL_1_HOUR, strings.one_hour),
+        ];
+        for (id, interval, label) in freq_items {
+            let label_str = native_interop::wide_str(label);
+            let flags = if !adaptive_polling && interval == current_interval {
+                MF_CHECKED
+            } else {
+                MENU_ITEM_FLAGS(0)
+            };
+            let _ = AppendMenuW(
+                freq_menu,
+                flags,
+                id as usize,
+                PCWSTR::from_raw(label_str.as_ptr()),
+            );
         }
+
+        let freq_label = native_interop::wide_str(strings.update_frequency);
+        let _ = AppendMenuW(
+            menu,
+            MF_POPUP,
+            freq_menu.0 as usize,
+            PCWSTR::from_raw(freq_label.as_ptr()),
+        );
+
+        // Models submenu
+        let models_menu = CreatePopupMenu().unwrap();
+        let claude_label = claude_code_menu_label(strings, language, claude_code_available);
+        let claude_model = native_interop::wide_str(&claude_label);
+        let claude_flags = if !claude_code_available {
+            MF_GRAYED
+        } else if show_claude_code {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            models_menu,
+            claude_flags,
+            IDM_MODEL_CLAUDE_CODE as usize,
+            PCWSTR::from_raw(claude_model.as_ptr()),
+        );
+
+        let codex_model = native_interop::wide_str(strings.codex_model);
+        let codex_flags = if show_codex {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            models_menu,
+            codex_flags,
+            IDM_MODEL_CODEX as usize,
+            PCWSTR::from_raw(codex_model.as_ptr()),
+        );
+
+        let antigravity_model = native_interop::wide_str(strings.antigravity_model);
+        let antigravity_flags = if show_antigravity {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            models_menu,
+            antigravity_flags,
+            IDM_MODEL_ANTIGRAVITY as usize,
+            PCWSTR::from_raw(antigravity_model.as_ptr()),
+        );
+        if show_antigravity {
+            append_antigravity_group_menu(models_menu, language);
+        }
+
+        let models_label = native_interop::wide_str(strings.models);
+        let _ = AppendMenuW(
+            menu,
+            MF_POPUP,
+            models_menu.0 as usize,
+            PCWSTR::from_raw(models_label.as_ptr()),
+        );
+
+        // Usage window visibility submenu. Keep at least one window enabled.
+        let usage_menu = CreatePopupMenu().unwrap();
+        let session_label =
+            native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
+                "5 小时额度"
+            } else {
+                "5-hour quota"
+            });
+        let session_flags = if show_session_window {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            usage_menu,
+            session_flags,
+            IDM_SHOW_SESSION_WINDOW as usize,
+            PCWSTR::from_raw(session_label.as_ptr()),
+        );
+        let weekly_label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
+            "每周额度"
+        } else {
+            "Weekly quota"
+        });
+        let weekly_flags = if show_weekly_window {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            usage_menu,
+            weekly_flags,
+            IDM_SHOW_WEEKLY_WINDOW as usize,
+            PCWSTR::from_raw(weekly_label.as_ptr()),
+        );
+        let _ = AppendMenuW(usage_menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let mixed_label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
+            "默认（混合）"
+        } else {
+            "Default (Mixed)"
+        });
+        let mixed_flags = if usage_display == UsageDisplayMode::Mixed {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            usage_menu,
+            mixed_flags,
+            IDM_USAGE_DISPLAY_MIXED as usize,
+            PCWSTR::from_raw(mixed_label.as_ptr()),
+        );
+        let remaining_label =
+            native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
+                "剩余"
+            } else {
+                "Remaining"
+            });
+        let remaining_flags = if usage_display == UsageDisplayMode::Remaining {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            usage_menu,
+            remaining_flags,
+            IDM_USAGE_DISPLAY_REMAINING as usize,
+            PCWSTR::from_raw(remaining_label.as_ptr()),
+        );
+        let used_label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
+            "已用"
+        } else {
+            "Used"
+        });
+        let used_flags = if usage_display == UsageDisplayMode::Used {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            usage_menu,
+            used_flags,
+            IDM_USAGE_DISPLAY_USED as usize,
+            PCWSTR::from_raw(used_label.as_ptr()),
+        );
+        let usage_label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
+            "显示用量"
+        } else {
+            "Usage display"
+        });
+        let _ = AppendMenuW(
+            menu,
+            MF_POPUP,
+            usage_menu.0 as usize,
+            PCWSTR::from_raw(usage_label.as_ptr()),
+        );
+
+        let credit_menu = CreatePopupMenu().unwrap();
+        let credit_items = [
+            (
+                IDM_CREDIT_DISPLAY_ALWAYS,
+                CreditDisplayMode::Always,
+                strings.credit_always,
+            ),
+            (
+                IDM_CREDIT_DISPLAY_WHEN_NEEDED,
+                CreditDisplayMode::WhenNeeded,
+                strings.credit_when_needed,
+            ),
+            (
+                IDM_CREDIT_DISPLAY_OFF,
+                CreditDisplayMode::Off,
+                strings.credit_off,
+            ),
+        ];
+        for (id, mode, label) in credit_items {
+            let label = native_interop::wide_str(label);
+            let flags = if credit_display == mode {
+                MF_CHECKED
+            } else {
+                MENU_ITEM_FLAGS(0)
+            };
+            let _ = AppendMenuW(
+                credit_menu,
+                flags,
+                id as usize,
+                PCWSTR::from_raw(label.as_ptr()),
+            );
+        }
+        let _ = AppendMenuW(credit_menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let position_items = [
+            (
+                IDM_CREDIT_POSITION_LEFT,
+                CreditPosition::Left,
+                strings.credit_left,
+            ),
+            (
+                IDM_CREDIT_POSITION_RIGHT,
+                CreditPosition::Right,
+                strings.credit_right,
+            ),
+        ];
+        for (id, position, label) in position_items {
+            let label = native_interop::wide_str(label);
+            let flags = if credit_position == position {
+                MF_CHECKED
+            } else {
+                MENU_ITEM_FLAGS(0)
+            };
+            let _ = AppendMenuW(
+                credit_menu,
+                flags,
+                id as usize,
+                PCWSTR::from_raw(label.as_ptr()),
+            );
+        }
+        let _ = AppendMenuW(credit_menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let credit_value_items = [
+            (
+                IDM_CREDIT_VALUE_CREDITS,
+                CreditValueMode::Credits,
+                strings.credits,
+            ),
+            (
+                IDM_CREDIT_VALUE_USD,
+                CreditValueMode::UsdEstimate,
+                strings.credit_usd_estimate,
+            ),
+        ];
+        for (id, mode, label) in credit_value_items {
+            let label = native_interop::wide_str(label);
+            let flags = if credit_value_mode == mode {
+                MF_CHECKED
+            } else {
+                MENU_ITEM_FLAGS(0)
+            };
+            let _ = AppendMenuW(
+                credit_menu,
+                flags,
+                id as usize,
+                PCWSTR::from_raw(label.as_ptr()),
+            );
+        }
+        let credit_label = native_interop::wide_str(strings.credit_display);
+        let _ = AppendMenuW(
+            menu,
+            MF_POPUP,
+            credit_menu.0 as usize,
+            PCWSTR::from_raw(credit_label.as_ptr()),
+        );
+
+        // Low-quota alert thresholds. Each threshold is independently selectable.
+        let alert_menu = CreatePopupMenu().unwrap();
+        let off_label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
+            "关闭"
+        } else {
+            "Off"
+        });
+        let _ = AppendMenuW(
+            alert_menu,
+            if alert_thresholds_percent.is_empty() {
+                MF_CHECKED
+            } else {
+                MENU_ITEM_FLAGS(0)
+            },
+            IDM_ALERT_OFF as usize,
+            PCWSTR::from_raw(off_label.as_ptr()),
+        );
+        let _ = AppendMenuW(alert_menu, MF_SEPARATOR, 0, PCWSTR::null());
+        let alert_items = [
+            (IDM_ALERT_2, 2u8),
+            (IDM_ALERT_5, 5u8),
+            (IDM_ALERT_10, 10u8),
+            (IDM_ALERT_20, 20u8),
+            (IDM_ALERT_30, 30u8),
+        ];
+        for (id, threshold) in alert_items {
+            let label = if language == LanguageId::SimplifiedChinese {
+                format!("剩余 {threshold}%")
+            } else {
+                format!("{threshold}% remaining")
+            };
+            let label = native_interop::wide_str(&label);
+            let flags = if alert_thresholds_percent.contains(&threshold) {
+                MF_CHECKED
+            } else {
+                MENU_ITEM_FLAGS(0)
+            };
+            let _ = AppendMenuW(
+                alert_menu,
+                flags,
+                id as usize,
+                PCWSTR::from_raw(label.as_ptr()),
+            );
+        }
+        let alert_label = native_interop::wide_str(if language == LanguageId::SimplifiedChinese {
+            "额度提醒"
+        } else {
+            "Quota alerts"
+        });
+        let _ = AppendMenuW(
+            menu,
+            MF_POPUP,
+            alert_menu.0 as usize,
+            PCWSTR::from_raw(alert_label.as_ptr()),
+        );
+
+        // Settings submenu
+        let settings_menu = CreatePopupMenu().unwrap();
+
+        let startup_str = native_interop::wide_str(strings.start_with_windows);
+        let startup_flags = if is_startup_enabled() {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            settings_menu,
+            startup_flags,
+            IDM_START_WITH_WINDOWS as usize,
+            PCWSTR::from_raw(startup_str.as_ptr()),
+        );
+
+        let drag_handle_str = native_interop::wide_str(strings.show_drag_handle);
+        let drag_handle_flags = if show_drag_handle {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            settings_menu,
+            drag_handle_flags,
+            IDM_SHOW_DRAG_HANDLE as usize,
+            PCWSTR::from_raw(drag_handle_str.as_ptr()),
+        );
+
+        let reset_pos_str = native_interop::wide_str(strings.reset_position);
+        let _ = AppendMenuW(
+            settings_menu,
+            MENU_ITEM_FLAGS(0),
+            IDM_RESET_POSITION as usize,
+            PCWSTR::from_raw(reset_pos_str.as_ptr()),
+        );
+
+        let codex_mcp_label = native_interop::wide_str(strings.enable_codex_mcp);
+        let codex_mcp_flags = if enable_codex_mcp {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            settings_menu,
+            codex_mcp_flags,
+            IDM_ENABLE_CODEX_MCP as usize,
+            PCWSTR::from_raw(codex_mcp_label.as_ptr()),
+        );
+        if show_claude_code {
+            append_menu_choice(
+                settings_menu,
+                IDM_CLAUDE_DESKTOP_SIGN_IN,
+                claude_desktop_sign_in,
+                if language == LanguageId::SimplifiedChinese {
+                    "使用 Claude 桌面版登录（只读）"
+                } else {
+                    "Use Claude Desktop sign-in (read-only)"
+                },
+            );
+        }
+
+        // Appearance: the Solid Dark and Taskbar Blend profiles (upstream #7's
+        // preset and factory look), individual choices, then this fork's colours.
+        let chinese = language == LanguageId::SimplifiedChinese;
+        let appearance_menu = CreatePopupMenu().unwrap();
+        append_menu_choice(
+            appearance_menu,
+            IDM_PROFILE_SOLID_DARK,
+            appearance.is_solid_dark_profile(),
+            if chinese {
+                "纯色深色"
+            } else {
+                "Solid Dark"
+            },
+        );
+        append_menu_choice(
+            appearance_menu,
+            IDM_PROFILE_TASKBAR_BLEND,
+            appearance.is_taskbar_blend_profile(),
+            if chinese {
+                "融入任务栏"
+            } else {
+                "Taskbar Blend"
+            },
+        );
+        let _ = AppendMenuW(appearance_menu, MF_SEPARATOR, 0, PCWSTR::null());
+        append_menu_choice(
+            appearance_menu,
+            IDM_PROVIDER_ICONS,
+            appearance.show_provider_icons,
+            if chinese {
+                "显示服务图标"
+            } else {
+                "Show provider icons"
+            },
+        );
+
+        let palette_menu = CreatePopupMenu().unwrap();
+        for (id, palette, english, simplified) in [
+            (
+                IDM_PALETTE_SYSTEM,
+                Palette::System,
+                "Follow system",
+                "跟随系统",
+            ),
+            (
+                IDM_PALETTE_DARK,
+                Palette::HighContrastDark,
+                "High contrast dark",
+                "高对比深色",
+            ),
+            (
+                IDM_PALETTE_LIGHT,
+                Palette::HighContrastLight,
+                "High contrast light",
+                "高对比浅色",
+            ),
+        ] {
+            append_menu_choice(
+                palette_menu,
+                id,
+                appearance.palette == palette,
+                if chinese { simplified } else { english },
+            );
+        }
+        append_submenu(
+            appearance_menu,
+            palette_menu,
+            if chinese {
+                "文字与背景"
+            } else {
+                "Contrast"
+            },
+        );
+
+        let style_menu = CreatePopupMenu().unwrap();
+        append_menu_choice(
+            style_menu,
+            IDM_BAR_CONTINUOUS,
+            appearance.bar_style == BarStyle::Continuous,
+            if chinese {
+                "连续圆角"
+            } else {
+                "Continuous rounded"
+            },
+        );
+        append_menu_choice(
+            style_menu,
+            IDM_BAR_SEGMENTED,
+            appearance.bar_style == BarStyle::Segmented,
+            if chinese { "分段" } else { "Segmented" },
+        );
+        let _ = AppendMenuW(style_menu, MF_SEPARATOR, 0, PCWSTR::null());
+        append_menu_choice(
+            style_menu,
+            IDM_BAR_STANDARD,
+            appearance.bar_thickness == BarThickness::Standard,
+            if chinese {
+                "标准粗细"
+            } else {
+                "Standard thickness"
+            },
+        );
+        append_menu_choice(
+            style_menu,
+            IDM_BAR_SLIM,
+            appearance.bar_thickness == BarThickness::Slim,
+            if chinese { "细" } else { "Slim" },
+        );
+        append_submenu(
+            appearance_menu,
+            style_menu,
+            if chinese { "进度条" } else { "Bars" },
+        );
+
+        let font_menu = CreatePopupMenu().unwrap();
+        append_menu_choice(
+            font_menu,
+            IDM_FONT_STANDARD,
+            appearance.font_size == FontSize::Standard,
+            if chinese { "标准" } else { "Standard" },
+        );
+        append_menu_choice(
+            font_menu,
+            IDM_FONT_LARGE,
+            appearance.font_size == FontSize::Large,
+            if chinese { "较大" } else { "Larger" },
+        );
+        append_submenu(
+            appearance_menu,
+            font_menu,
+            if chinese { "文字大小" } else { "Text size" },
+        );
+
+        let colors_menu = CreatePopupMenu().unwrap();
+        let no_explicit_colors =
+            bar_color.is_none() && provider_colors_are_default(&appearance.provider_colors);
+        append_menu_choice(
+            colors_menu,
+            IDM_COLORS_DEFAULT,
+            no_explicit_colors,
+            if chinese {
+                "默认颜色（按服务区分）"
+            } else {
+                "Default provider colors"
+            },
+        );
+        append_menu_choice(
+            colors_menu,
+            IDM_BAR_COLOR_WINDOWS_ACCENT,
+            bar_color.as_deref() == Some(BAR_COLOR_WINDOWS_ACCENT),
+            if chinese {
+                "全部使用 Windows 强调色"
+            } else {
+                "Windows accent for all bars"
+            },
+        );
+        append_menu_choice(
+            colors_menu,
+            IDM_BAR_COLOR_CUSTOM,
+            bar_color
+                .as_deref()
+                .is_some_and(|value| value != BAR_COLOR_WINDOWS_ACCENT),
+            if chinese {
+                "全部使用自定义颜色..."
+            } else {
+                "One custom color for all bars..."
+            },
+        );
+        let _ = AppendMenuW(colors_menu, MF_SEPARATOR, 0, PCWSTR::null());
+        for (id, provider, shown, name) in [
+            (
+                IDM_COLOR_CLAUDE,
+                crate::provider_icons::Provider::Claude,
+                show_claude_code,
+                strings.claude_code_model,
+            ),
+            (
+                IDM_COLOR_CODEX,
+                crate::provider_icons::Provider::Codex,
+                show_codex,
+                strings.codex_model,
+            ),
+            (
+                IDM_COLOR_ANTIGRAVITY,
+                crate::provider_icons::Provider::Antigravity,
+                show_antigravity,
+                strings.antigravity_model,
+            ),
+        ] {
+            if !shown {
+                continue;
+            }
+            let label = if chinese {
+                format!("{name} 颜色...")
+            } else {
+                format!("{name} color...")
+            };
+            append_menu_choice(
+                colors_menu,
+                id,
+                appearance.provider_colors.get(provider).is_some(),
+                &label,
+            );
+        }
+        append_submenu(
+            appearance_menu,
+            colors_menu,
+            if chinese { "颜色" } else { "Colors" },
+        );
+        append_submenu(
+            settings_menu,
+            appearance_menu,
+            if chinese { "外观" } else { "Appearance" },
+        );
+
+        let language_menu = CreatePopupMenu().unwrap();
+        let system_label = native_interop::wide_str(strings.system_default);
+        let system_flags = if language_override.is_none() {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            language_menu,
+            system_flags,
+            IDM_LANG_SYSTEM as usize,
+            PCWSTR::from_raw(system_label.as_ptr()),
+        );
+
+        for language in LanguageId::ALL {
+            let id = match language {
+                LanguageId::English => IDM_LANG_ENGLISH,
+                LanguageId::Dutch => IDM_LANG_DUTCH,
+                LanguageId::Spanish => IDM_LANG_SPANISH,
+                LanguageId::French => IDM_LANG_FRENCH,
+                LanguageId::German => IDM_LANG_GERMAN,
+                LanguageId::Japanese => IDM_LANG_JAPANESE,
+                LanguageId::Korean => IDM_LANG_KOREAN,
+                LanguageId::SimplifiedChinese => IDM_LANG_SIMPLIFIED_CHINESE,
+                LanguageId::TraditionalChinese => IDM_LANG_TRADITIONAL_CHINESE,
+                LanguageId::Russian => IDM_LANG_RUSSIAN,
+                LanguageId::PortugueseBrazil => IDM_LANG_PORTUGUESE_BRAZIL,
+            };
+            let label_str = native_interop::wide_str(language.native_name());
+            let flags = if language_override == Some(language) {
+                MF_CHECKED
+            } else {
+                MENU_ITEM_FLAGS(0)
+            };
+            let _ = AppendMenuW(
+                language_menu,
+                flags,
+                id as usize,
+                PCWSTR::from_raw(label_str.as_ptr()),
+            );
+        }
+
+        let language_label = native_interop::wide_str(strings.language);
+        let _ = AppendMenuW(
+            settings_menu,
+            MF_POPUP,
+            language_menu.0 as usize,
+            PCWSTR::from_raw(language_label.as_ptr()),
+        );
+
+        let _ = AppendMenuW(settings_menu, MF_SEPARATOR, 0, PCWSTR::null());
+
+        let identity_label = native_interop::wide_str(&build_info::identity());
+        let _ = AppendMenuW(
+            settings_menu,
+            MF_GRAYED,
+            0,
+            PCWSTR::from_raw(identity_label.as_ptr()),
+        );
+
+        let version_label = version_action_label(strings, &update_status);
+        let version_str = native_interop::wide_str(&version_label);
+        let version_flags = if matches!(
+            update_status,
+            UpdateStatus::Checking | UpdateStatus::Applying
+        ) {
+            MF_GRAYED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            settings_menu,
+            version_flags,
+            IDM_VERSION_ACTION as usize,
+            PCWSTR::from_raw(version_str.as_ptr()),
+        );
+
+        let open_log_label = native_interop::wide_str(strings.open_log_file);
+        let _ = AppendMenuW(
+            settings_menu,
+            MENU_ITEM_FLAGS(0),
+            IDM_OPEN_LOG_FILE as usize,
+            PCWSTR::from_raw(open_log_label.as_ptr()),
+        );
+
+        let settings_label = native_interop::wide_str(strings.settings);
+        let _ = AppendMenuW(
+            menu,
+            MF_POPUP,
+            settings_menu.0 as usize,
+            PCWSTR::from_raw(settings_label.as_ptr()),
+        );
+
+        let widget_label = native_interop::wide_str(strings.show_widget);
+        let widget_flags = if widget_visible {
+            MF_CHECKED
+        } else {
+            MENU_ITEM_FLAGS(0)
+        };
+        let _ = AppendMenuW(
+            menu,
+            widget_flags,
+            tray_icon::IDM_TOGGLE_WIDGET as usize,
+            PCWSTR::from_raw(widget_label.as_ptr()),
+        );
+
         let _ = AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null());
-        let exit = native_interop::wide_str(strings.exit);
-        let _ = AppendMenuW(menu, MENU_ITEM_FLAGS(0), 2, PCWSTR::from_raw(exit.as_ptr()));
+
+        let exit_str = native_interop::wide_str(strings.exit);
+        let _ = AppendMenuW(
+            menu,
+            MENU_ITEM_FLAGS(0),
+            2,
+            PCWSTR::from_raw(exit_str.as_ptr()),
+        );
 
         // Menus follow the widget's palette, like the hover popup.
         crate::menu_theme::apply(appearance.is_dark(theme::is_dark_mode()));
@@ -7859,6 +8402,22 @@ mod tests {
         assert_eq!(
             service_tooltip("Claude Code", "13%", "86%", false, true),
             "Claude Code: 7d 86%"
+        );
+    }
+
+    #[test]
+    fn unavailable_claude_cli_has_an_explicit_menu_label() {
+        assert_eq!(
+            claude_code_menu_label(
+                LanguageId::SimplifiedChinese.strings(),
+                LanguageId::SimplifiedChinese,
+                false,
+            ),
+            "Claude Code（需登录 CLI）"
+        );
+        assert_eq!(
+            claude_code_menu_label(LanguageId::English.strings(), LanguageId::English, true),
+            "Claude Code"
         );
     }
 
@@ -9775,6 +10334,12 @@ mod tests {
             right_credit_x.unwrap() + sc(credit_panel_width - HORIZONTAL_GUTTER) + sc(RIGHT_MARGIN),
             total_width
         );
+        assert!(is_drag_handle_point(true, 1, sc(WIDGET_HEIGHT) / 2));
+        assert!(is_drag_handle_point(
+            true,
+            sc(DRAG_HANDLE_HIT_W - 1),
+            sc(WIDGET_HEIGHT) / 2
+        ));
         assert_eq!(row_bar_segment_count(1), SEGMENT_COUNT);
     }
 
@@ -9835,97 +10400,7 @@ mod tests {
     }
 
     #[test]
-    fn settings_preview_paints_a_sample_widget() {
-        let appearance = Appearance {
-            reset_time_display: ResetTimeDisplay::Clock,
-            ..Appearance::default()
-        };
-        let width = settings_preview_width(&appearance, LanguageId::Japanese);
-        let height = sc(WIDGET_HEIGHT);
-        assert!(width > 200);
-        unsafe {
-            let dc = CreateCompatibleDC(HDC::default());
-            let bmi = BITMAPINFO {
-                bmiHeader: BITMAPINFOHEADER {
-                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
-                    biWidth: width,
-                    biHeight: -height,
-                    biPlanes: 1,
-                    biBitCount: 32,
-                    ..Default::default()
-                },
-                ..Default::default()
-            };
-            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
-            let dib = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
-            let old = SelectObject(dc, dib);
-            paint_settings_preview(
-                dc,
-                width,
-                height,
-                &appearance,
-                None,
-                false,
-                LanguageId::Japanese,
-            );
-            let pixels = std::slice::from_raw_parts(bits as *const u32, (width * height) as usize);
-            let background = pixels[0] & 0x00FF_FFFF;
-            let painted = pixels
-                .iter()
-                .filter(|p| (*p & 0x00FF_FFFF) != background)
-                .count();
-            assert!(painted > 500, "only {painted} painted pixels");
-            if let Some(path) = std::env::var_os("CODEX_PREVIEW_BMP") {
-                let mut file = Vec::new();
-                let size = (width * height * 4) as u32;
-                file.extend_from_slice(b"BM");
-                file.extend_from_slice(&(54 + size).to_le_bytes());
-                file.extend_from_slice(&[0; 4]);
-                file.extend_from_slice(&54u32.to_le_bytes());
-                file.extend_from_slice(&40u32.to_le_bytes());
-                file.extend_from_slice(&width.to_le_bytes());
-                file.extend_from_slice(&(-height).to_le_bytes());
-                file.extend_from_slice(&1u16.to_le_bytes());
-                file.extend_from_slice(&32u16.to_le_bytes());
-                file.extend_from_slice(&[0; 24]);
-                for p in pixels {
-                    file.extend_from_slice(&p.to_le_bytes());
-                }
-                std::fs::write(path, file).unwrap();
-            }
-            SelectObject(dc, old);
-            let _ = DeleteObject(dib);
-            let _ = DeleteDC(dc);
-        }
-    }
-
-    #[test]
-    fn upstream_v1_11_settings_keep_every_compatible_preference() {
-        let settings = parse_settings_leniently(
-            r#"{"tray_offset":0,"language":"ja","poll_interval_ms":60000,
-                "quota_display_mode":"used","show_claude_code":true,"show_codex":true,
-                "appearance":{"palette":"system","bar_thickness":"thin","font_size":"12",
-                              "color_mode":"brand","reset_time_display":"clock",
-                              "hide_provider_logos":true},
-                "settings_theme":"system","reset_observations":[null,null]}"#,
-        )
-        .expect("lenient parse");
-        assert!(settings.show_claude_code);
-        assert_eq!(settings.language.as_deref(), Some("ja"));
-        assert_eq!(settings.poll_interval_ms, 60000);
-        assert_eq!(settings.usage_display, "used");
-        assert_eq!(settings.appearance.bar_thickness, BarThickness::Slim);
-        assert_eq!(settings.appearance.font_size, FontSize::Standard);
-        assert!(!settings.appearance.show_provider_icons);
-        assert_eq!(
-            settings.appearance.reset_time_display,
-            ResetTimeDisplay::Clock
-        );
-        assert!(parse_settings_leniently("not json").is_none());
-    }
-
-    #[test]
-    fn drag_handle_is_retired_and_controls_layout() {
+    fn drag_handle_defaults_hidden_persists_and_controls_layout_and_hit_testing() {
         let old = normalize_settings(
             serde_json::from_str::<SettingsFile>(r#"{"show_codex":true}"#).unwrap(),
         );
@@ -9940,9 +10415,7 @@ mod tests {
             let restored = normalize_settings(
                 serde_json::from_str(&serde_json::to_string(&settings).unwrap()).unwrap(),
             );
-            // The grip is retired: moving is done by dragging the widget.
-            let _ = show_drag_handle;
-            assert!(!restored.show_drag_handle);
+            assert_eq!(restored.show_drag_handle, show_drag_handle);
             assert_eq!(restored.tray_offset, 321);
         }
 
@@ -9992,6 +10465,8 @@ mod tests {
             shown_quota_x - hidden_quota_x,
             drag_handle_reserved_width(true)
         );
+        assert!(!is_drag_handle_point(false, 1, sc(WIDGET_HEIGHT) / 2));
+        assert!(is_drag_handle_point(true, 1, sc(WIDGET_HEIGHT) / 2));
     }
 
     #[test]
@@ -10065,7 +10540,6 @@ mod persisted_snapshot_tests {
             data_sources: Default::default(),
             persisted: Default::default(),
             claude_desktop_sign_in: true,
-            settings_theme: SettingsTheme::System,
             antigravity_quota_group: None,
             recovery_gate: Default::default(),
             recovery_watch: None,
@@ -10085,7 +10559,6 @@ mod persisted_snapshot_tests {
             tray_offset: 0,
             manual_position: false,
             dragging: false,
-            drag_pressed: false,
             drag_start_mouse_x: 0,
             drag_start_client_x: 0,
             drag_start_offset: 0,
