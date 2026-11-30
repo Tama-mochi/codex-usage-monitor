@@ -51,7 +51,26 @@ struct GitHubAsset {
 }
 
 pub fn handle_cli_mode(args: &[String]) -> Option<i32> {
-    if args.len() == 5 && args[1] == "--apply-update" {
+    if args.get(1).map(String::as_str) == Some("--check-update-policy") {
+        // The WinGet child invokes this after waiting for the parent. Use the
+        // same parser and system folders as every other update boundary.
+        return Some(if args.len() == 2 && require_updates_enabled().is_ok() {
+            0
+        } else {
+            1
+        });
+    }
+    if args.get(1).map(String::as_str) == Some("--apply-update") {
+        // This entry point also runs in the staged helper, before the UI starts.
+        // Never allow command-line invocation to bypass the persisted policy.
+        if let Err(error) = require_updates_enabled() {
+            eprintln!("{error}");
+            return Some(1);
+        }
+        if args.len() != 5 {
+            eprintln!("Invalid update helper arguments.");
+            return Some(1);
+        }
         let target = PathBuf::from(&args[2]);
         let source = PathBuf::from(&args[3]);
         let pid = args[4].parse::<u32>().unwrap_or(0);
@@ -75,13 +94,22 @@ pub fn current_install_channel() -> InstallChannel {
 }
 
 pub fn check_for_updates() -> Result<UpdateCheckResult, String> {
-    match fetch_latest_release()? {
+    check_for_updates_with(crate::privacy::updates_enabled(), fetch_latest_release)
+}
+
+fn check_for_updates_with(
+    enabled: bool,
+    fetch: impl FnOnce() -> Result<Option<ReleaseDescriptor>, String>,
+) -> Result<UpdateCheckResult, String> {
+    require_update_permission(enabled)?;
+    match fetch()? {
         Some(release) => Ok(UpdateCheckResult::Available(release)),
         None => Ok(UpdateCheckResult::UpToDate),
     }
 }
 
 pub fn begin_self_update(release: &ReleaseDescriptor) -> Result<(), String> {
+    require_updates_enabled()?;
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Unable to locate current executable: {e}"))?;
     ensure_target_location_writable(&current_exe)?;
@@ -110,6 +138,7 @@ pub fn begin_self_update(release: &ReleaseDescriptor) -> Result<(), String> {
         &partial_download_path,
         &download_path,
     )?;
+    require_updates_enabled()?;
     std::fs::copy(&current_exe, &helper_path)
         .map_err(|e| format!("Unable to prepare updater helper: {e}"))?;
 
@@ -117,6 +146,7 @@ pub fn begin_self_update(release: &ReleaseDescriptor) -> Result<(), String> {
     let target = current_exe.to_string_lossy().to_string();
     let source = download_path.to_string_lossy().to_string();
 
+    require_updates_enabled()?;
     Command::new(&helper_path)
         .arg("--apply-update")
         .arg(target)
@@ -133,6 +163,16 @@ pub fn begin_self_update(release: &ReleaseDescriptor) -> Result<(), String> {
 }
 
 fn apply_update(target: PathBuf, source: PathBuf, pid: u32) -> Result<(), String> {
+    apply_update_with_policy(target, source, pid, crate::privacy::updates_enabled)
+}
+
+fn apply_update_with_policy(
+    target: PathBuf,
+    source: PathBuf,
+    pid: u32,
+    updates_enabled: impl Fn() -> bool,
+) -> Result<(), String> {
+    require_update_permission(updates_enabled())?;
     if !source.exists() {
         return Err(format!(
             "Downloaded update not found at {}",
@@ -141,7 +181,13 @@ fn apply_update(target: PathBuf, source: PathBuf, pid: u32) -> Result<(), String
     }
 
     wait_for_process_exit(pid, Duration::from_secs(30))?;
+    // Recheck after waiting: the user may have disabled updates meanwhile.
+    require_update_permission(updates_enabled())?;
     let backup = replace_target_binary(&target, &source)?;
+    if let Err(error) = require_update_permission(updates_enabled()) {
+        rollback_target_binary(&target, backup.as_deref())?;
+        return Err(error);
+    }
     if let Err(error) = relaunch_target(&target) {
         rollback_target_binary(&target, backup.as_deref())?;
         return Err(error);
@@ -155,10 +201,12 @@ fn apply_update(target: PathBuf, source: PathBuf, pid: u32) -> Result<(), String
 }
 
 fn fetch_latest_release() -> Result<Option<ReleaseDescriptor>, String> {
+    require_updates_enabled()?;
     let (owner, repo) = github_repo()?;
     let url = format!("https://api.github.com/repos/{owner}/{repo}/releases/latest");
     let agent = build_agent()?;
 
+    require_updates_enabled()?;
     let response = agent
         .get(&url)
         .set("Accept", GITHUB_API_ACCEPT)
@@ -196,6 +244,7 @@ fn fetch_latest_release() -> Result<Option<ReleaseDescriptor>, String> {
 }
 
 fn fetch_release_checksum(agent: &ureq::Agent, url: &str) -> Result<String, String> {
+    require_updates_enabled()?;
     let response = agent
         .get(url)
         .set("User-Agent", user_agent())
@@ -232,7 +281,9 @@ fn download_release_asset(
     partial_path: &Path,
     final_path: &Path,
 ) -> Result<(), String> {
+    require_updates_enabled()?;
     let agent = build_agent()?;
+    require_updates_enabled()?;
     let response = agent
         .get(url)
         .set("User-Agent", user_agent())
@@ -245,6 +296,11 @@ fn download_release_asset(
     let mut hasher = Sha256::new();
     let mut buffer = [0u8; 64 * 1024];
     loop {
+        if let Err(error) = require_updates_enabled() {
+            drop(file);
+            let _ = std::fs::remove_file(partial_path);
+            return Err(error);
+        }
         let count = reader
             .read(&mut buffer)
             .map_err(|e| format!("Unable to read the downloaded update: {e}"))?;
@@ -267,6 +323,8 @@ fn download_release_asset(
         ));
     }
 
+    require_updates_enabled()?;
+    drop(file);
     std::fs::rename(partial_path, final_path)
         .map_err(|e| format!("Unable to finalize the downloaded update file: {e}"))?;
 
@@ -477,6 +535,7 @@ fn wide_str(value: &str) -> Vec<u16> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     use std::time::{SystemTime, UNIX_EPOCH};
 
     fn test_directory(name: &str) -> PathBuf {
@@ -560,7 +619,7 @@ mod tests {
         std::fs::write(&target, b"known-good-version").unwrap();
         std::fs::write(&source, b"not-a-windows-executable").unwrap();
 
-        let error = apply_update(target.clone(), source, 0).unwrap_err();
+        let error = apply_update_with_policy(target.clone(), source, 0, || true).unwrap_err();
 
         assert!(error.contains("restarted") || error.contains("start"));
         assert_eq!(std::fs::read(&target).unwrap(), b"known-good-version");

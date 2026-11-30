@@ -1,5 +1,4 @@
 use std::collections::hash_map::DefaultHasher;
-use std::collections::HashMap;
 use std::ffi::c_void;
 use std::hash::{Hash, Hasher};
 use std::io::{BufRead, BufReader, Write};
@@ -32,7 +31,7 @@ pub enum PollError {
     NoCredentials,
     TokenExpired,
     NetworkUnavailable,
-    RateLimited,
+    RateLimited(Option<u32>),
     ServerError,
     RequestFailed,
     /// The provider answered without the quota the owner chose (an Antigravity
@@ -53,7 +52,7 @@ impl PollError {
             Self::NoCredentials => "no_credentials",
             Self::TokenExpired => "token_expired",
             Self::NetworkUnavailable => "network_unavailable",
-            Self::RateLimited => "rate_limited",
+            Self::RateLimited(_) => "rate_limited",
             Self::ServerError => "server_error",
             Self::RequestFailed => "invalid_response",
             Self::Unavailable => "unavailable",
@@ -238,47 +237,37 @@ struct AntigravityLoadResponse {
 }
 
 #[derive(Deserialize)]
-struct AntigravityModelsResponse {
-    models: HashMap<String, AntigravityModelInfo>,
+struct AntigravityCliUsage {
+    status: String,
+    command: AntigravityCliCommand,
 }
 
 #[derive(Deserialize)]
-struct AntigravityModelInfo {
-    #[serde(rename = "quotaInfo")]
-    quota_info: Option<AntigravityQuotaInfo>,
-}
-
-#[derive(Deserialize)]
-struct AntigravityQuotaInfo {
-    #[serde(rename = "remainingFraction")]
-    remaining_fraction: Option<f64>,
-    #[serde(rename = "resetTime")]
-    reset_time: Option<String>,
+struct AntigravityCliCommand {
+    name: String,
+    data: AntigravityQuotaSummaryResponse,
 }
 
 #[derive(Deserialize)]
 struct AntigravityQuotaSummaryResponse {
-    groups: Option<Vec<AntigravityQuotaSummaryGroup>>,
+    groups: Vec<AntigravityQuotaSummaryGroup>,
 }
 
 #[derive(Deserialize)]
 struct AntigravityQuotaSummaryGroup {
-    #[serde(rename = "displayName")]
+    #[serde(rename = "displayName", alias = "name")]
     display_name: Option<String>,
-    description: Option<String>,
     buckets: Option<Vec<AntigravityQuotaSummaryBucket>>,
 }
 
-#[derive(Clone, Deserialize)]
+#[derive(Deserialize)]
 struct AntigravityQuotaSummaryBucket {
-    #[serde(rename = "bucketId")]
+    #[serde(rename = "bucketId", alias = "id")]
     bucket_id: Option<String>,
-    #[serde(rename = "displayName")]
-    display_name: Option<String>,
     window: Option<String>,
-    #[serde(rename = "remainingFraction")]
+    #[serde(rename = "remainingFraction", alias = "remaining_fraction")]
     remaining_fraction: Option<f64>,
-    #[serde(rename = "resetTime")]
+    #[serde(rename = "resetTime", alias = "reset_time")]
     reset_time: Option<String>,
 }
 
@@ -955,7 +944,21 @@ fn fetch_claude_passively(
 }
 
 fn poll_codex() -> Result<UsageData, PollError> {
-    let creds = match read_codex_credentials() {
+    poll_codex_with(
+        read_codex_credentials,
+        fetch_codex_usage,
+        crate::privacy::passive_monitoring,
+        cli_refresh_codex_token,
+    )
+}
+
+fn poll_codex_with(
+    mut read_credentials: impl FnMut() -> Option<CodexTokenData>,
+    mut fetch_usage: impl FnMut(&str, Option<&str>) -> Result<UsageData, PollError>,
+    passive: impl Fn() -> bool,
+    refresh: impl FnOnce(),
+) -> Result<UsageData, PollError> {
+    let creds = match read_credentials() {
         Some(creds) => creds,
         None => {
             diagnose::log("Codex usage poll failed: no Codex credentials found");
@@ -1181,18 +1184,37 @@ fn receive_app_server_response(
 fn run_with_timeout(cmd: &mut Command, timeout: Duration) -> Option<std::process::Output> {
     let mut child = cmd.spawn().ok()?;
     let start = std::time::Instant::now();
+    // Drain stdout while the child is running so a full pipe cannot prevent exit.
+    let reader = child.stdout.take().map(|mut stdout| {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let result = stdout.read_to_end(&mut bytes).map(|_| bytes);
+            let _ = sender.send(result);
+        });
+        receiver
+    });
+
     loop {
         match child.try_wait() {
-            Ok(Some(_)) => return child.wait_with_output().ok(),
-            Ok(None) => {
-                if start.elapsed() > timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
+            Ok(Some(_)) => {
+                let mut output = child.wait_with_output().ok()?;
+                if let Some(reader) = reader {
+                    output.stdout = reader
+                        .recv_timeout(timeout.saturating_sub(start.elapsed()))
+                        .ok()?
+                        .ok()?;
                 }
+                return Some(output);
+            }
+            Ok(None) if start.elapsed() < timeout => {
                 std::thread::sleep(Duration::from_millis(100));
             }
-            Err(_) => return None,
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
         }
     }
 }
@@ -1297,6 +1319,8 @@ fn resolve_windows_codex_path() -> String {
 fn build_agent() -> Result<ureq::Agent, PollError> {
     let tls = native_tls::TlsConnector::new().map_err(|_| PollError::RequestFailed)?;
     Ok(ureq::AgentBuilder::new()
+        .https_only(true)
+        .redirects(0)
         .timeout(Duration::from_secs(30))
         .tls_connector(std::sync::Arc::new(tls))
         .build())
@@ -1305,7 +1329,7 @@ fn build_agent() -> Result<ureq::Agent, PollError> {
 fn classify_http_status(status: u16) -> PollError {
     match status {
         401 | 403 => PollError::AuthRequired,
-        429 => PollError::RateLimited,
+        429 => PollError::RateLimited(None),
         500..=599 => PollError::ServerError,
         _ => PollError::RequestFailed,
     }
@@ -1566,6 +1590,15 @@ fn codex_section_from_window(window: &CodexRateLimitWindow) -> UsageSection {
         resets_at: unix_to_system_time(Some(window.reset_at)),
         available: true,
     }
+    parse_antigravity_cli_usage(&output.stdout, group)
+}
+
+fn parse_antigravity_cli_usage(stdout: &[u8], group: Option<&str>) -> Option<UsageData> {
+    let result: AntigravityCliUsage = serde_json::from_slice(stdout).ok()?;
+    if result.status != "SUCCESS" || result.command.name != "usage" {
+        return None;
+    }
+    Some(select_antigravity_group(result.command.data, group))
 }
 
 fn fetch_antigravity_usage(token: &str) -> Result<UsageData, PollError> {
@@ -1573,15 +1606,24 @@ fn fetch_antigravity_usage(token: &str) -> Result<UsageData, PollError> {
     let mut last_error = PollError::RequestFailed;
 
     for base_url in ANTIGRAVITY_ENDPOINTS {
-        match fetch_antigravity_usage_from_endpoint(base_url, token) {
-            Ok(data) => return Ok(data),
+        let summary = fetch_antigravity_project(base_url, token).and_then(|project| {
+            fetch_antigravity_quota_summary(base_url, token, project.as_deref(), group)
+        });
+        match summary {
+            Ok(data) if data.session.has_reading() || data.weekly.has_reading() => return Ok(data),
+            Ok(data) => {
+                let saved = missing.get_or_insert_with(UsageData::default);
+                saved.antigravity_groups.extend(data.antigravity_groups);
+                saved.antigravity_groups.sort_unstable();
+                saved.antigravity_groups.dedup();
+            }
             Err(PollError::AuthRequired) => auth_error = true,
             Err(error) => last_error = error,
         }
     }
 
-    if auth_error {
-        Err(PollError::AuthRequired)
+    missing.ok_or(if auth_error {
+        PollError::AuthRequired
     } else {
         Err(last_error)
     }
@@ -1651,7 +1693,7 @@ fn fetch_antigravity_project(base_url: &str, token: &str) -> Result<Option<Strin
     Ok(response.project.filter(|project| !project.is_empty()))
 }
 
-fn fetch_antigravity_model_quota(
+fn fetch_antigravity_quota_summary(
     base_url: &str,
     token: &str,
     project: Option<&str>,
@@ -2022,7 +2064,7 @@ fn unix_to_system_time(unix_secs: Option<i64>) -> Option<SystemTime> {
     if secs < 0 {
         return None;
     }
-    Some(UNIX_EPOCH + Duration::from_secs(secs as u64))
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs as u64))
 }
 
 struct Credentials {
@@ -2374,7 +2416,7 @@ fn is_token_expired(expires_at: Option<i64>) -> bool {
     now >= exp
 }
 
-/// Parse an ISO 8601 timestamp string into a SystemTime.
+/// Parse a reset timestamp and apply its UTC offset.
 fn parse_iso8601(s: Option<&str>) -> Option<SystemTime> {
     let s = s?.trim();
     // Formats seen: "2026-03-05T08:00:00.321598+00:00", "...Z", and local
@@ -2403,54 +2445,82 @@ fn parse_iso8601(s: Option<&str>) -> Option<SystemTime> {
         .map(|secs| UNIX_EPOCH + Duration::from_secs(secs))
 }
 
-/// Minimal datetime parser — avoids pulling in chrono/time crates.
-fn parse_datetime_to_unix(s: &str, _fmt: &str) -> Result<u64, ()> {
-    // Extract date and time parts from "YYYY-MM-DDTHH:MM:SS[.frac]"
-    let (date_str, time_str) = s.split_once('T').ok_or(())?;
-    let date_parts: Vec<&str> = date_str.split('-').collect();
-    if date_parts.len() != 3 {
-        return Err(());
+    // Fractional seconds are accepted and dropped (whole-second precision).
+    let (clock, fraction) = clock.split_once('.').unwrap_or((clock, "0"));
+    if fraction.is_empty() || !fraction.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let mut clock_parts = clock.split(':');
+    let hour = parse_fixed_digits(clock_parts.next()?, 2)?;
+    let minute = parse_fixed_digits(clock_parts.next()?, 2)?;
+    let second = parse_fixed_digits(clock_parts.next()?, 2)?;
+    // 60 allows a leap second, read as the next second's start.
+    if clock_parts.next().is_some() || hour > 23 || minute > 59 || second > 60 {
+        return None;
     }
 
-    let year: u64 = date_parts[0].parse().map_err(|_| ())?;
-    let month: u64 = date_parts[1].parse().map_err(|_| ())?;
-    let day: u64 = date_parts[2].parse().map_err(|_| ())?;
-
-    // Strip fractional seconds
-    let time_base = time_str.split('.').next().unwrap_or(time_str);
-    let time_parts: Vec<&str> = time_base.split(':').collect();
-    if time_parts.len() != 3 {
-        return Err(());
-    }
-
-    let hour: u64 = time_parts[0].parse().map_err(|_| ())?;
-    let min: u64 = time_parts[1].parse().map_err(|_| ())?;
-    let sec: u64 = time_parts[2].parse().map_err(|_| ())?;
-
-    // Days from year (using a simplified calculation for dates after 1970)
-    let mut days: u64 = 0;
-    for y in 1970..year {
-        days += if is_leap(y) { 366 } else { 365 };
-    }
-
-    let month_days = [0, 31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
-    for m in 1..month {
-        days += month_days[m as usize];
-        if m == 2 && is_leap(year) {
-            days += 1;
-        }
-    }
-    days += day - 1;
-
-    Ok(days * 86400 + hour * 3600 + min * 60 + sec)
+    let days = days_since_unix_epoch(year, month, day);
+    let local = days * 86_400 + hour * 3_600 + minute * 60 + second;
+    let utc = local.checked_sub(offset_secs)?;
+    u64::try_from(utc)
+        .ok()
+        .map(|secs| UNIX_EPOCH + Duration::from_secs(secs))
 }
 
-fn is_leap(y: u64) -> bool {
-    (y % 4 == 0 && y % 100 != 0) || y % 400 == 0
+/// `Z`, `±HH:MM` or `±HHMM` as seconds east of UTC.
+fn parse_utc_offset(zone: &str) -> Option<i64> {
+    if zone.eq_ignore_ascii_case("z") {
+        return Some(0);
+    }
+    let sign = match zone.as_bytes().first()? {
+        b'+' => 1,
+        b'-' => -1,
+        _ => return None,
+    };
+    let digits = &zone[1..];
+    let (hours, minutes) = match digits.split_once(':') {
+        Some(parts) => parts,
+        None if digits.len() == 4 => digits.split_at(2),
+        None => return None,
+    };
+    let hours = parse_fixed_digits(hours, 2)?;
+    let minutes = parse_fixed_digits(minutes, 2)?;
+    if hours > 23 || minutes > 59 {
+        return None;
+    }
+    Some(sign * (hours * 3_600 + minutes * 60))
 }
 
-/// Format a usage section for the compact taskbar display.
-pub fn format_line(
+/// A field of exactly `len` ASCII digits.
+fn parse_fixed_digits(text: &str, len: usize) -> Option<i64> {
+    (text.len() == len && text.bytes().all(|b| b.is_ascii_digit()))
+        .then(|| text.parse().ok())
+        .flatten()
+}
+
+fn is_leap(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || year % 400 == 0
+}
+
+fn days_in_month(year: i64, month: i64) -> i64 {
+    match month {
+        2 if is_leap(year) => 29,
+        2 => 28,
+        4 | 6 | 9 | 11 => 30,
+        _ => 31,
+    }
+}
+
+/// Days from 1970-01-01 to a valid date in 1970..=9999.
+fn days_since_unix_epoch(year: i64, month: i64, day: i64) -> i64 {
+    let years = (1970..year)
+        .map(|y| if is_leap(y) { 366 } else { 365 })
+        .sum::<i64>();
+    let months = (1..month).map(|m| days_in_month(year, m)).sum::<i64>();
+    years + months + day - 1
+}
+
+pub fn format_quota_line(
     section: &UsageSection,
     strings: Strings,
     is_simplified_chinese: bool,
@@ -2514,6 +2584,15 @@ pub fn format_codex_line(
     } else {
         format!("{percentage} {countdown}")
     }
+    let pct = format_percent(mode.percentage(section.percentage));
+    let Some(reset) = section.resets_at else {
+        return pct;
+    };
+    let countdown = match reset.duration_since(now) {
+        Ok(remaining) => format_countdown_from_secs(remaining.as_secs(), strings),
+        Err(_) => strings.now.to_string(),
+    };
+    format!("{pct} \u{00b7} {countdown}")
 }
 
 fn format_simplified_chinese_line(
@@ -2605,20 +2684,6 @@ pub fn window_exhausted(used_percentage: f64) -> bool {
 
 pub fn remaining_percentage(used_percentage: f64) -> f64 {
     (100.0 - used_percentage).clamp(0.0, 100.0)
-}
-
-fn format_countdown(resets_at: Option<SystemTime>, strings: Strings) -> String {
-    let reset = match resets_at {
-        Some(t) => t,
-        None => return String::new(),
-    };
-
-    let remaining = match reset.duration_since(SystemTime::now()) {
-        Ok(d) => d,
-        Err(_) => return strings.now.to_string(),
-    };
-
-    format_countdown_from_secs(remaining.as_secs(), strings)
 }
 
 /// Calculate how long until the display text would change
@@ -3177,6 +3242,27 @@ garbage line provider request started provider=claude
     }
 
     #[test]
+    fn credential_signature_detects_same_length_rewrites_within_one_second() {
+        let path = std::env::temp_dir().join(format!(
+            "quota-credential-signature-{}.json",
+            std::process::id()
+        ));
+        let mut file = std::fs::File::create(&path).unwrap();
+        use std::io::Write;
+        file.write_all(b"fixture").unwrap();
+        let time = UNIX_EPOCH + Duration::from_secs(1700000000);
+        file.set_modified(time + Duration::from_millis(100))
+            .unwrap();
+        let before = windows_credential_watch_signature(&path);
+        file.set_modified(time + Duration::from_millis(200))
+            .unwrap();
+        let after = windows_credential_watch_signature(&path);
+        assert_ne!(before, after);
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn claude_credentials_path_honors_custom_config_directory() {
         assert_eq!(
             windows_credentials_path_from(
@@ -3258,6 +3344,20 @@ garbage line provider request started provider=claude
         assert!(usage.session.resets_at.is_none());
         assert_eq!(usage.weekly.percentage, 21.0);
         assert!(usage.weekly.resets_at.is_some());
+        for language in [
+            crate::localization::LanguageId::SimplifiedChinese,
+            crate::localization::LanguageId::English,
+        ] {
+            assert_eq!(
+                format_quota_line(
+                    &usage.session,
+                    language.strings(),
+                    QuotaDisplayMode::Remaining,
+                    UNIX_EPOCH
+                ),
+                "--"
+            );
+        }
     }
 
     #[test]
@@ -3350,10 +3450,59 @@ garbage line provider request started provider=claude
     }
 
     #[test]
+    fn codex_session_only_zero_usage_keeps_real_quota_visible() {
+        let response: CodexUsageResponse = serde_json::from_str(
+            r#"{
+                "rate_limit": {
+                    "primary_window": {
+                        "used_percent": 0,
+                        "limit_window_seconds": 18000,
+                        "reset_at": 1784500338
+                    },
+                    "secondary_window": null
+                }
+            }"#,
+        )
+        .unwrap();
+        let usage = codex_usage_from_response(response).unwrap();
+        let strings = crate::localization::LanguageId::SimplifiedChinese.strings();
+        assert!(format_quota_line(
+            &usage.session,
+            strings,
+            QuotaDisplayMode::Remaining,
+            UNIX_EPOCH
+        )
+        .starts_with("100%"));
+        assert_eq!(
+            format_quota_line(
+                &usage.weekly,
+                strings,
+                QuotaDisplayMode::Remaining,
+                UNIX_EPOCH
+            ),
+            "--"
+        );
+    }
+
+    #[test]
+    fn rate_limit_response_preserves_valid_retry_hints() {
+        for (header, expected) in [("120", Some(120_000)), ("invalid", None)] {
+            let response: ureq::Response =
+                format!("HTTP/1.1 429 Too Many Requests\r\nRetry-After: {header}\r\n\r\n")
+                    .parse()
+                    .unwrap();
+            assert_eq!(
+                classify_ureq_error(&ureq::Error::Status(429, response)),
+                PollError::RateLimited(expected)
+            );
+        }
+    }
+
+    #[test]
     fn classifies_http_failures_for_user_visible_recovery() {
         assert_eq!(classify_http_status(401), PollError::AuthRequired);
         assert_eq!(classify_http_status(403), PollError::AuthRequired);
-        assert_eq!(classify_http_status(429), PollError::RateLimited);
+        assert_eq!(classify_http_status(429), PollError::RateLimited(None));
         assert_eq!(classify_http_status(500), PollError::ServerError);
         assert_eq!(classify_http_status(503), PollError::ServerError);
         assert_eq!(classify_http_status(404), PollError::RequestFailed);
@@ -3395,6 +3544,20 @@ garbage line provider request started provider=claude
             format_simplified_chinese_values(97.0, Some(weekly_reset), UsageWindowKind::Weekly,),
             "剩余97% 07/17重置"
         );
+        for value in [
+            "2026-13-01T12:00:00Z",
+            "2026-00-01T12:00:00Z",
+            "2026-11-00T12:00:00Z",
+            "2026-02-29T12:00:00Z",
+            "2026-04-31T12:00:00Z",
+            "2026-11-21T24:00:00Z",
+            "2026-11-21T12:00:00+00:99",
+            "2026-11-21T12:00:00.Z",
+        ] {
+            assert_eq!(parse_iso8601(Some(value)), None, "{value}");
+        }
+        assert!(parse_iso8601(Some("2024-02-29T12:00:00Z")).is_some());
+        assert!(unix_to_system_time(Some(i64::MAX)).is_none());
     }
 
     #[test]
@@ -3911,5 +4074,219 @@ garbage line provider request started provider=claude
         }
         let auto = select_antigravity_group(&partial, None).unwrap();
         assert_eq!(auto.quota_group.as_deref(), Some("Claude and GPT models"));
+    }
+
+    #[test]
+    fn antigravity_cli_reads_only_the_shared_gemini_group() {
+        let usage = parse_antigravity_cli_usage(
+            br#"{
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [
+                {"name": "Gemini 4 Argon", "buckets": [
+                    {"id": "gemini-argon-wtu-weekly", "window": "weekly", "remaining_fraction": 1}
+                ]},
+                {"name": "Claude and GPT models", "buckets": [
+                    {"id": "3p-5h", "window": "5h", "remaining_fraction": 1},
+                    {"id": "3p-weekly", "window": "weekly", "remaining_fraction": 1}
+                ]},
+                {"name": "Gemini Models", "buckets": [
+                    {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.9700914,
+                     "reset_time": "2026-11-28T08:48:16Z"},
+                    {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.8953199,
+                     "reset_time": "2026-11-21T13:48:16Z"}
+                ]}
+            ]}}
+        }"#,
+            None,
+        )
+        .expect("valid usage result");
+
+        let strings = crate::localization::LanguageId::English.strings();
+        assert!(format_quota_line(
+            &usage.session,
+            strings,
+            QuotaDisplayMode::Remaining,
+            UNIX_EPOCH
+        )
+        .starts_with("90%"));
+        assert!(format_quota_line(
+            &usage.weekly,
+            strings,
+            QuotaDisplayMode::Remaining,
+            UNIX_EPOCH
+        )
+        .starts_with("97%"));
+        assert_eq!(
+            usage.session.resets_at,
+            parse_iso8601(Some("2026-11-21T13:48:16Z"))
+        );
+        assert_eq!(
+            usage.weekly.resets_at,
+            parse_iso8601(Some("2026-11-28T08:48:16Z"))
+        );
+    }
+
+    #[test]
+    fn antigravity_ignores_third_party_and_argon_only_summary() {
+        let summary = serde_json::from_str(r#"{
+            "groups": [
+                {"displayName": "Claude and GPT models", "buckets": [
+                    {"bucketId": "3p-5h", "window": "5h", "remainingFraction": 1},
+                    {"bucketId": "3p-weekly", "window": "weekly", "remainingFraction": 1}
+                ]},
+                {"displayName": "Gemini 4 Argon", "buckets": [
+                    {"bucketId": "gemini-argon-wtu-weekly", "window": "weekly", "remainingFraction": 1}
+                ]}
+            ]
+        }"#).unwrap();
+        assert!(antigravity_usage_from_summary(summary).is_none());
+    }
+
+    #[test]
+    fn antigravity_distinguishes_a_missing_window_from_full_quota_without_reset() {
+        let summary = serde_json::from_str(
+            r#"{
+            "groups": [{"displayName": "Gemini Models", "buckets": [
+                {"bucketId": "gemini-weekly", "window": "weekly", "remainingFraction": 1}
+            ]}]
+        }"#,
+        )
+        .unwrap();
+        let usage = antigravity_usage_from_summary(summary).unwrap();
+        let strings = crate::localization::LanguageId::SimplifiedChinese.strings();
+        assert_eq!(
+            format_quota_line(
+                &usage.session,
+                strings,
+                QuotaDisplayMode::Remaining,
+                UNIX_EPOCH
+            ),
+            "--"
+        );
+        assert_eq!(
+            format_quota_line(
+                &usage.weekly,
+                strings,
+                QuotaDisplayMode::Remaining,
+                UNIX_EPOCH
+            ),
+            "100%"
+        );
+    }
+    #[test]
+    fn passive_codex_auth_failures_do_not_launch_refresh_or_retry() {
+        for status in [401, 403] {
+            let mut credential_reads = 0;
+            let mut quota_requests = 0;
+            let result = poll_codex_with(
+                || {
+                    credential_reads += 1;
+                    Some(CodexTokenData {
+                        access_token: "fixture-token".into(),
+                        account_id: Some("fixture-account".into()),
+                    })
+                },
+                |token, account| {
+                    quota_requests += 1;
+                    assert_eq!(token, "fixture-token");
+                    assert_eq!(account, Some("fixture-account"));
+                    let response: ureq::Response =
+                        format!("HTTP/1.1 {status} Unauthorized\r\n\r\n")
+                            .parse()
+                            .unwrap();
+                    Err(classify_ureq_error(&ureq::Error::Status(status, response)))
+                },
+                || true,
+                || panic!("a passive poll must not launch the Codex CLI"),
+            );
+            assert_eq!(result.unwrap_err(), PollError::AuthRequired);
+            assert_eq!(credential_reads, 1);
+            assert_eq!(quota_requests, 1);
+        }
+    }
+
+    #[test]
+    fn passive_claude_preserves_quota_without_generating_reset_timestamps() {
+        let reset = UNIX_EPOCH + Duration::from_secs(1_900_000_000);
+        let usage = fetch_claude_usage_with(
+            || true,
+            || {
+                Ok(Some(UsageData {
+                    session: UsageSection::reported(12.0, None),
+                    weekly: UsageSection::reported(34.0, Some(reset)),
+                    ..Default::default()
+                }))
+            },
+            || panic!("missing reset timestamps must not trigger model requests"),
+        )
+        .unwrap();
+        assert_eq!(usage.session.percentage, 12.0);
+        assert_eq!(usage.session.resets_at, None);
+        assert_eq!(usage.weekly.percentage, 34.0);
+        assert_eq!(usage.weekly.resets_at, Some(reset));
+    }
+
+    #[test]
+    fn passive_claude_unavailable_or_unauthorized_usage_never_calls_messages_api() {
+        for (response, expected) in [
+            (Ok(None), PollError::RequestFailed),
+            (Err(classify_http_status(401)), PollError::AuthRequired),
+            (Err(classify_http_status(403)), PollError::AuthRequired),
+        ] {
+            let result = fetch_claude_usage_with(
+                || true,
+                || response,
+                || panic!("a failed passive quota request must not generate a message"),
+            );
+            assert_eq!(result.unwrap_err(), expected);
+        }
+    }
+    #[test]
+    fn saved_display_direction_is_independent_of_language() {
+        use crate::localization::LanguageId;
+        let section = UsageSection::reported(85.0, None);
+        for language in [
+            LanguageId::English,
+            LanguageId::Italian,
+            LanguageId::SimplifiedChinese,
+        ] {
+            assert_eq!(
+                format_quota_line(
+                    &section,
+                    language.strings(),
+                    QuotaDisplayMode::Remaining,
+                    UNIX_EPOCH
+                ),
+                "15%"
+            );
+            assert_eq!(
+                format_quota_line(
+                    &section,
+                    language.strings(),
+                    QuotaDisplayMode::Used,
+                    UNIX_EPOCH
+                ),
+                "85%"
+            );
+        }
+    }
+
+    #[test]
+    fn selected_antigravity_group_has_its_own_windows_and_never_substitutes_another_group() {
+        let json = r#"{"groups":[
+            {"name":"Gemini Models","buckets":[{"window":"5h","remaining_fraction":0.5}]},
+            {"name":"Gemini 4 Argon","buckets":[{"window":"weekly","remaining_fraction":0.84}]}
+        ]}"#;
+        let summary = || serde_json::from_str(json).unwrap();
+        let argon = select_antigravity_group(summary(), Some("Gemini 4 Argon"));
+        assert!(!argon.session.has_reading());
+        assert!((argon.weekly.percentage - 16.0).abs() < 0.0001);
+        let absent = select_antigravity_group(summary(), Some("Claude and GPT models"));
+        assert!(!absent.session.has_reading());
+        assert!(!absent.weekly.has_reading());
+        assert_eq!(absent.antigravity_groups.len(), 2);
+        assert!(select_antigravity_group(summary(), None)
+            .session
+            .has_reading());
     }
 }

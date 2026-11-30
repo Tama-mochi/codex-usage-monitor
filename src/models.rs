@@ -30,3 +30,20 @@ pub struct AppUsageData {
     pub codex: Option<UsageData>,
     pub antigravity: Option<UsageData>,
 }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QuotaDisplayMode {
+    Used,
+    #[default]
+    Remaining,
+}
+
+impl QuotaDisplayMode {
+    pub fn percentage(self, used: f64) -> f64 {
+        match self {
+            Self::Used => used.clamp(0.0, 100.0),
+            Self::Remaining => (100.0 - used).clamp(0.0, 100.0),
+        }
+    }
+}

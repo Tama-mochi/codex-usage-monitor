@@ -27,6 +27,7 @@ mod window;
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
+    privacy::initialize(&args);
     let diagnose_enabled = args.iter().any(|arg| arg == "--diagnose");
     match diagnose::init(diagnose_enabled) {
         Ok(path) => {

@@ -6,7 +6,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
-use windows::core::PCWSTR;
+use windows::core::{w, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::{GetModuleFileNameW, GetModuleHandleW};
@@ -35,6 +35,9 @@ use crate::taskbar_layout::{self, LayoutAction, LayoutEventGate};
 use crate::theme;
 use crate::tray_icon;
 use crate::updater::{self, ReleaseDescriptor, UpdateCheckResult};
+
+#[path = "settings_window.rs"]
+mod settings_window;
 
 /// Wrapper to make HWND sendable across threads (safe for PostMessage usage)
 #[derive(Clone, Copy)]
@@ -83,10 +86,11 @@ struct AppState {
     antigravity_session_text: String,
     antigravity_weekly_percent: f64,
     antigravity_weekly_text: String,
-    claude_code_available: bool,
     show_claude_code: bool,
     show_codex: bool,
     show_antigravity: bool,
+    antigravity_quota_group: Option<String>,
+    antigravity_groups: Vec<String>,
     show_session_window: bool,
     show_weekly_window: bool,
     show_drag_handle: bool,
@@ -100,6 +104,11 @@ struct AppState {
     appearance: Appearance,
     alert_thresholds_percent: Vec<u8>,
     notified_quota_windows: BTreeSet<String>,
+    notify_on_reset: bool,
+    reset_observations: crate::reset_alerts::ResetObservations,
+    mcp_enabled: bool,
+    mcp_port: Option<u16>,
+    mcp_unavailable: bool,
 
     data: Option<AppUsageData>,
     provider_health: [crate::provider_health::ProviderHealth; 3],
@@ -169,8 +178,11 @@ const IDM_FREQ_30SEC: u16 = 14;
 const IDM_FREQ_5MIN: u16 = 11;
 const IDM_FREQ_15MIN: u16 = 12;
 const IDM_FREQ_1HOUR: u16 = 13;
+const IDM_ADAPTIVE_REFRESH: u16 = 14;
 const IDM_START_WITH_WINDOWS: u16 = 20;
+const IDM_SETTINGS: u16 = 21;
 const IDM_RESET_POSITION: u16 = 30;
+const IDM_ANCHOR_LEFT: u16 = 34;
 const IDM_VERSION_ACTION: u16 = 31;
 const IDM_SHOW_DRAG_HANDLE: u16 = 32;
 const IDM_LANG_SYSTEM: u16 = 40;
@@ -185,6 +197,14 @@ const IDM_LANG_TRADITIONAL_CHINESE: u16 = 48;
 const IDM_LANG_RUSSIAN: u16 = 49;
 const IDM_LANG_PORTUGUESE_BRAZIL: u16 = 50;
 const IDM_LANG_SIMPLIFIED_CHINESE: u16 = 51;
+const IDM_LANG_ITALIAN: u16 = 52;
+const IDM_QUOTA_USED: u16 = 53;
+const IDM_QUOTA_REMAINING: u16 = 54;
+const IDM_PASSIVE_MONITORING: u16 = 55;
+const IDM_UPDATES_ENABLED: u16 = 56;
+const IDM_MCP_SERVER: u16 = 35;
+const MAX_QUOTA_GROUPS: usize = 32;
+const IDM_ALERT_RESET: u16 = 84;
 const IDM_MODEL_CLAUDE_CODE: u16 = 60;
 const IDM_MODEL_CODEX: u16 = 61;
 const IDM_MODEL_ANTIGRAVITY: u16 = 62;
@@ -322,6 +342,10 @@ fn relaunch_self() {
         std::thread::sleep(Duration::from_secs(RELAUNCH_BACKOFF_SECS));
     }
 
+    if EXIT_REQUESTED.load(Ordering::Relaxed) {
+        return;
+    }
+
     let exe = match std::env::current_exe() {
         Ok(exe) => exe,
         Err(error) => {
@@ -347,21 +371,21 @@ fn relaunch_self() {
     }
 }
 
-/// Detect explorer.exe restarts and recover from them.
-///
-/// Once explorer destroys the taskbar, our embedded child window is destroyed
-/// and the UI message loop is dead, so recovery cannot happen in-process. This
-/// dedicated thread (independent of the dead message loop) polls the taskbar
-/// handle and, when it changes, relaunches the widget as a fresh process.
+/// Recover after Explorer replaces the taskbar or destroys our embedded window.
 fn spawn_taskbar_watchdog() {
     std::thread::spawn(move || loop {
         std::thread::sleep(Duration::from_secs(TASKBAR_WATCH_INTERVAL_SECS));
-        let stored = {
+        if EXIT_REQUESTED.load(Ordering::Relaxed) {
+            return;
+        }
+        let attachment = {
             let state = lock_state();
-            state.as_ref().and_then(|s| s.taskbar_hwnd)
+            state.as_ref().and_then(|s| {
+                s.taskbar_hwnd
+                    .map(|taskbar| (taskbar, s.hwnd, s.monitor_device.clone()))
+            })
         };
-        // Only relevant once we have embedded into a taskbar at least once.
-        let Some(old) = stored else {
+        let Some((old, widget, preferred)) = attachment else {
             continue;
         };
         let taskbars = native_interop::find_taskbars();
@@ -402,6 +426,14 @@ fn spawn_taskbar_watchdog() {
             }
         }
     });
+}
+
+fn needs_taskbar_relaunch(
+    widget_alive: bool,
+    taskbar_present: bool,
+    taskbar_available: bool,
+) -> bool {
+    taskbar_available && (!widget_alive || !taskbar_present)
 }
 
 fn load_embedded_app_icons() -> (HICON, HICON) {
@@ -472,12 +504,180 @@ fn legacy_settings_path() -> PathBuf {
     appdata_path(LEGACY_SETTINGS_DIR)
 }
 
-#[derive(Debug, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum Palette {
+    #[default]
+    System,
+    HighContrastDark,
+    HighContrastLight,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BarStyle {
+    #[default]
+    Continuous,
+    #[serde(alias = "classic_segmented")]
+    Segmented,
+    Dots,
+    Battery,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BarThickness {
+    #[serde(alias = "slim")]
+    Thin,
+    #[default]
+    #[serde(alias = "standard")]
+    Medium,
+    Thick,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum FontSize {
+    #[default]
+    #[serde(rename = "12", alias = "standard")]
+    Px12,
+    #[serde(rename = "14", alias = "large")]
+    Px14,
+    #[serde(rename = "16")]
+    Px16,
+}
+
+impl FontSize {
+    fn px(self) -> i32 {
+        match self {
+            Self::Px12 => 12,
+            Self::Px14 => 14,
+            Self::Px16 => 16,
+        }
+    }
+
+    fn fit(self, height: i32, rows: i32, scale: impl Fn(i32) -> i32) -> Self {
+        let fits = |size: Self| rows * scale(size.px() + 6) <= height;
+        match self {
+            Self::Px16 if fits(Self::Px16) => Self::Px16,
+            Self::Px14 | Self::Px16 if fits(Self::Px14) => Self::Px14,
+            _ => Self::Px12,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum SettingsTheme {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ColorMode {
+    #[default]
+    Brand,
+    Remaining,
+    Single,
+}
+
+fn remaining_bar_color(remaining: f64, dark: bool) -> Color {
+    let (light, dark_color) = if remaining > 50.0 {
+        ("#137A46", "#4ADE80")
+    } else if remaining >= 20.0 {
+        ("#8A5900", "#FBBF24")
+    } else {
+        ("#BA3039", "#FB7185")
+    };
+    Color::from_hex(if dark { dark_color } else { light })
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum ResetTimeDisplay {
+    #[default]
+    Countdown,
+    Clock,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+struct Appearance {
+    palette: Palette,
+    bar_style: BarStyle,
+    bar_thickness: BarThickness,
+    font_size: FontSize,
+    color_mode: ColorMode,
+    single_color: SingleColor,
+    hide_provider_logos: bool,
+    hide_period_labels: bool,
+    percent_inside_battery: bool,
+    reset_time_display: ResetTimeDisplay,
+}
+
+impl Appearance {
+    fn translucent_dark_taskbar() -> Self {
+        Self {
+            palette: Palette::HighContrastDark,
+            bar_style: BarStyle::Continuous,
+            bar_thickness: BarThickness::Thin,
+            font_size: FontSize::Px14,
+            ..Self::default()
+        }
+    }
+    fn is_dark(self, system_is_dark: bool) -> bool {
+        match self.palette {
+            Palette::System => system_is_dark,
+            Palette::HighContrastDark => true,
+            Palette::HighContrastLight => false,
+        }
+    }
+
+    fn font_px(self) -> i32 {
+        self.font_size.px()
+    }
+
+    fn shows_percent_in_battery(self) -> bool {
+        self.bar_style == BarStyle::Battery && self.percent_inside_battery
+    }
+
+    fn row_height(self) -> i32 {
+        sc(self.font_px() + 6)
+    }
+
+    fn bar_height(self, row_height: i32) -> i32 {
+        sc(match self.bar_thickness {
+            BarThickness::Thin => 4,
+            BarThickness::Medium => 7,
+            BarThickness::Thick => 10,
+        })
+        .min((row_height - sc(2)).max(1))
+    }
+
+    fn bar_color(self, provider: Provider, used: f64, dark: bool) -> Color {
+        match self.color_mode {
+            ColorMode::Remaining => remaining_bar_color(poller::remaining_percentage(used), dark),
+            ColorMode::Single => self.single_color.bar(dark),
+            ColorMode::Brand => match provider {
+                Provider::Claude => claude_accent_color(),
+                Provider::Codex => codex_brand_color(dark),
+                Provider::Antigravity => antigravity_accent_color(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
 struct SettingsFile {
     #[serde(default)]
     tray_offset: i32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     manual_position: Option<bool>,
+    #[serde(default)]
+    anchor_left: bool,
     #[serde(default)]
     taskbar_index: usize,
     /// Display device of the chosen taskbar (`\\.\DISPLAYn`); preferred over
@@ -486,8 +686,16 @@ struct SettingsFile {
     monitor_device: Option<String>,
     #[serde(default = "default_poll_interval")]
     poll_interval_ms: u32,
+    #[serde(default = "default_adaptive_refresh")]
+    adaptive_refresh: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     language: Option<String>,
+    #[serde(default)]
+    appearance: Appearance,
+    #[serde(default)]
+    settings_theme: SettingsTheme,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    quota_display_mode: Option<QuotaDisplayMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_update_check_unix: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -500,6 +708,8 @@ struct SettingsFile {
     show_codex: bool,
     #[serde(default = "default_show_antigravity")]
     show_antigravity: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    antigravity_quota_group: Option<String>,
     #[serde(default = "default_show_usage_window")]
     show_session_window: bool,
     #[serde(default = "default_show_usage_window")]
@@ -551,13 +761,18 @@ impl Default for SettingsFile {
             taskbar_index: 0,
             monitor_device: None,
             poll_interval_ms: default_poll_interval(),
+            adaptive_refresh: true,
             language: None,
+            appearance: Appearance::default(),
+            quota_display_mode: Some(QuotaDisplayMode::Remaining),
+            settings_theme: SettingsTheme::default(),
             last_update_check_unix: None,
             last_codex_exec_refresh_unix: None,
             widget_visible: true,
             show_claude_code: false,
             show_codex: true,
             show_antigravity: false,
+            antigravity_quota_group: None,
             show_session_window: true,
             show_weekly_window: true,
             show_drag_handle: false,
@@ -576,6 +791,10 @@ impl Default for SettingsFile {
             antigravity_quota_group: None,
         }
     }
+}
+
+fn default_adaptive_refresh() -> bool {
+    true
 }
 
 fn default_poll_interval() -> u32 {
@@ -1080,7 +1299,7 @@ fn default_show_usage_window() -> bool {
     true
 }
 
-fn load_settings(claude_code_available: bool) -> SettingsFile {
+fn load_settings() -> SettingsFile {
     let current_path = settings_path();
     let legacy_path = legacy_settings_path();
     let (settings, source) = load_settings_from_paths(&current_path, &legacy_path);
@@ -1110,11 +1329,6 @@ fn load_settings(claude_code_available: bool) -> SettingsFile {
                 legacy_path.display(),
                 current_path.display()
             ));
-        }
-        if claude_auto_disabled {
-            diagnose::log(
-                "disabled Claude Code monitoring because no CLI credentials are available",
-            );
         }
     }
     settings
@@ -1180,6 +1394,9 @@ fn start_mcp_if_enabled(
 }
 
 fn normalize_settings(mut settings: SettingsFile) -> SettingsFile {
+    if !(POLL_1_MIN..=POLL_1_HOUR).contains(&settings.poll_interval_ms) {
+        settings.poll_interval_ms = POLL_15_MIN;
+    }
     if !settings.show_claude_code && !settings.show_codex && !settings.show_antigravity {
         settings.show_codex = true;
     }
@@ -1239,39 +1456,46 @@ fn normalize_settings(mut settings: SettingsFile) -> SettingsFile {
             .provider_colors
             .set(provider, normalized);
     }
+    settings.antigravity_quota_group = settings
+        .antigravity_quota_group
+        .as_deref()
+        .and_then(poller::quota_group_name)
+        .filter(|name| !name.eq_ignore_ascii_case(poller::GEMINI_QUOTA_GROUP));
     settings.notified_quota_windows.sort();
     settings.notified_quota_windows.dedup();
     settings
 }
 
 fn save_settings(settings: &SettingsFile) {
-    let path = settings_path();
-    if let Some(parent) = path.parent() {
-        let _ = std::fs::create_dir_all(parent);
-    }
-    if let Ok(json) = serde_json::to_string_pretty(settings) {
-        let _ = std::fs::write(path, json);
+    if let Err(error) = settings_store::save(&settings_path(), || Some(settings.clone())) {
+        diagnose::log_error("unable to save settings", error);
     }
 }
 
 fn save_state_settings() {
-    let state = lock_state();
-    if let Some(s) = state.as_ref() {
-        save_settings(&SettingsFile {
+    let result = settings_store::save(&settings_path(), || {
+        let state = lock_state();
+        let privacy = crate::privacy::preferences();
+        state.as_ref().map(|s| SettingsFile {
             tray_offset: s.tray_offset,
             manual_position: Some(s.manual_position),
             taskbar_index: s.taskbar_index,
             monitor_device: s.monitor_device.clone(),
             poll_interval_ms: s.poll_interval_ms,
+            adaptive_refresh: s.adaptive_refresh,
             language: s
                 .language_override
                 .map(|language| language.code().to_string()),
+            appearance: s.appearance,
+            quota_display_mode: Some(s.quota_display_mode),
+            settings_theme: s.settings_theme,
             last_update_check_unix: s.last_update_check_unix,
             last_codex_exec_refresh_unix: s.last_codex_exec_refresh_unix,
             widget_visible: s.widget_visible,
             show_claude_code: s.show_claude_code,
             show_codex: s.show_codex,
             show_antigravity: s.show_antigravity,
+            antigravity_quota_group: s.antigravity_quota_group.clone(),
             show_session_window: s.show_session_window,
             show_weekly_window: s.show_weekly_window,
             show_drag_handle: s.show_drag_handle,
@@ -1302,6 +1526,39 @@ fn format_local_system_time(local: SYSTEMTIME) -> String {
         "{:04}-{:02}-{:02} {:02}:{:02}",
         local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute
     )
+}
+
+fn short_reset_time(reset: SYSTEMTIME, today: SYSTEMTIME, weekly: bool) -> String {
+    let reset_date = (reset.wYear, reset.wMonth, reset.wDay);
+    let today_date = (today.wYear, today.wMonth, today.wDay);
+    let clock = format!("{:02}:{:02}", reset.wHour, reset.wMinute);
+    let date = format!("{:02}/{:02}", reset.wMonth, reset.wDay);
+    if weekly {
+        date
+    } else if reset_date == today_date {
+        clock
+    } else {
+        format!("{date} {clock}")
+    }
+}
+
+fn clock_quota_line(
+    section: &crate::models::UsageSection,
+    mode: QuotaDisplayMode,
+    today: SYSTEMTIME,
+    weekly: bool,
+) -> String {
+    if !section.has_reading() {
+        return "--".into();
+    }
+    let percent = poller::format_percent(mode.percentage(section.percentage));
+    match section
+        .resets_at
+        .and_then(native_interop::system_time_to_local)
+    {
+        Some(reset) => format!("{percent}  {}", short_reset_time(reset, today, weekly)),
+        None => percent,
+    }
 }
 
 fn service_tooltip(
@@ -1340,20 +1597,6 @@ fn service_tooltip_with_credit(
         parts.push(format!("{label} {value}"));
     }
     format!("{service}: {}", parts.join(" | "))
-}
-
-fn claude_code_menu_label(
-    strings: Strings,
-    language: LanguageId,
-    claude_code_available: bool,
-) -> String {
-    if claude_code_available {
-        strings.claude_code_model.to_string()
-    } else if language == LanguageId::SimplifiedChinese {
-        "Claude Code（需登录 CLI）".to_string()
-    } else {
-        "Claude Code (CLI login required)".to_string()
-    }
 }
 
 struct QuotaAlert {
@@ -1710,10 +1953,18 @@ fn append_quota_alert_notification(
     });
 }
 
+fn antigravity_label(state: &AppState) -> String {
+    let group = state
+        .antigravity_quota_group
+        .as_deref()
+        .unwrap_or(poller::GEMINI_QUOTA_GROUP);
+    format!("Antigravity ({group})")
+}
+
 fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
     let state = lock_state();
     match state.as_ref() {
-        Some(s) if s.last_poll_ok => {
+        Some(s) if s.has_poll_result => {
             let mut services = Vec::new();
             let strings = s.language.strings();
             if s.show_claude_code {
@@ -1737,7 +1988,7 @@ fn tray_icon_data_from_state() -> Option<tray_icon::TrayIconData> {
             }
             if s.show_antigravity {
                 services.push(service_tooltip(
-                    strings.antigravity_model,
+                    &antigravity_label(s),
                     &s.antigravity_session_text,
                     &s.antigravity_weekly_text,
                     s.show_session_window,
@@ -1894,16 +2145,9 @@ fn attach_to_taskbar(hwnd: HWND, requested_index: usize, remember: bool) -> bool
         return false;
     }
 
-    let index = requested_index.min(taskbars.len().saturating_sub(1));
-    let taskbar = taskbars[index];
     diagnose::log(format!(
-        "taskbar selected index={index} count={} hwnd={:?} rect=({}, {}, {}, {})",
-        taskbars.len(),
-        taskbar.hwnd,
-        taskbar.rect.left,
-        taskbar.rect.top,
-        taskbar.rect.right,
-        taskbar.rect.bottom
+        "taskbar selected index={index} hwnd={:?} rect=({}, {}, {}, {})",
+        taskbar.hwnd, taskbar.rect.left, taskbar.rect.top, taskbar.rect.right, taskbar.rect.bottom
     ));
 
     let old_hook = {
@@ -1913,8 +2157,6 @@ fn attach_to_taskbar(hwnd: HWND, requested_index: usize, remember: bool) -> bool
     if let Some(hook) = old_hook {
         native_interop::unhook_win_event(hook);
     }
-
-    native_interop::embed_in_taskbar(hwnd, taskbar.hwnd);
 
     let tray_notify = native_interop::find_child_window(taskbar.hwnd, "TrayNotifyWnd");
     if tray_notify.is_some() {
@@ -1951,6 +2193,47 @@ fn attach_to_taskbar(hwnd: HWND, requested_index: usize, remember: bool) -> bool
         s.embedded = true;
     }
     true
+}
+
+fn preferred_taskbar_index(
+    taskbars: &[native_interop::TaskbarWindow],
+    monitor_device: Option<&str>,
+    legacy_index: usize,
+) -> usize {
+    match monitor_device {
+        Some(device) => taskbars
+            .iter()
+            .position(|taskbar| {
+                native_interop::taskbar_monitor_device(taskbar).as_deref() == Some(device)
+            })
+            .unwrap_or_else(|| {
+                taskbars
+                    .iter()
+                    .position(|taskbar| taskbar.is_primary)
+                    .unwrap_or(0)
+            }),
+        None => legacy_index.min(taskbars.len().saturating_sub(1)),
+    }
+}
+
+fn refresh_taskbar_selection(hwnd: HWND) -> bool {
+    let taskbars = native_interop::find_taskbars();
+    if taskbars.is_empty() {
+        return false;
+    }
+    let (preferred, legacy_index, current) = {
+        let state = lock_state();
+        let Some(s) = state.as_ref() else {
+            return false;
+        };
+        if s.dragging {
+            return false;
+        }
+        (s.monitor_device.clone(), s.taskbar_index, s.taskbar_hwnd)
+    };
+    let index = preferred_taskbar_index(&taskbars, preferred.as_deref(), legacy_index);
+    let taskbar = taskbars[index];
+    current != Some(taskbar.hwnd) && attach_to_taskbar(hwnd, taskbar, index)
 }
 
 fn taskbar_at_point(pt: POINT) -> Option<(usize, native_interop::TaskbarWindow)> {
@@ -2028,6 +2311,12 @@ fn auto_update_check_due(last_update_check_unix: Option<u64>) -> bool {
 }
 
 fn schedule_auto_update_check(hwnd: HWND) {
+    if !crate::privacy::updates_enabled() {
+        unsafe {
+            let _ = KillTimer(hwnd, TIMER_UPDATE_CHECK);
+        }
+        return;
+    }
     let delay_ms = {
         let state = lock_state();
         let Some(s) = state.as_ref() else {
@@ -2051,10 +2340,11 @@ fn schedule_auto_update_check(hwnd: HWND) {
     }
 }
 
-fn refresh_usage_texts(state: &mut AppState) {
-    if !state.last_poll_ok {
-        return;
-    }
+fn effective_poll_interval(state: &AppState) -> u32 {
+    state
+        .monitor
+        .delay_ms(Instant::now(), state.poll_interval_ms)
+}
 
     let strings = state.language.strings();
     let is_simplified_chinese = state.language == LanguageId::SimplifiedChinese;
@@ -2083,6 +2373,7 @@ fn refresh_usage_texts(state: &mut AppState) {
         state.session_text = missing_usage_text(&state.session_text, error, state.language);
         state.weekly_text = missing_usage_text(&state.weekly_text, error, state.language);
     }
+}
 
     if let Some(codex) = data.codex.as_ref() {
         state.codex_credit_text = codex
@@ -2112,6 +2403,7 @@ fn refresh_usage_texts(state: &mut AppState) {
         state.codex_weekly_text =
             missing_usage_text(&state.codex_weekly_text, error, state.language);
     }
+}
 
     if let Some(antigravity) = data.antigravity.as_ref() {
         state.antigravity_session_text = poller::format_line(
@@ -2373,6 +2665,7 @@ fn missing_usage_text(
         None if current.contains('%') => "!".to_string(),
         None => current.to_string(),
     }
+    changed
 }
 
 fn set_window_title(hwnd: HWND, strings: Strings) {
@@ -2425,6 +2718,23 @@ fn show_update_prompt(hwnd: HWND, strings: Strings, release: &ReleaseDescriptor)
     }
 }
 
+fn language_command(language: LanguageId) -> u16 {
+    match language {
+        LanguageId::English => IDM_LANG_ENGLISH,
+        LanguageId::Dutch => IDM_LANG_DUTCH,
+        LanguageId::Spanish => IDM_LANG_SPANISH,
+        LanguageId::French => IDM_LANG_FRENCH,
+        LanguageId::German => IDM_LANG_GERMAN,
+        LanguageId::Italian => IDM_LANG_ITALIAN,
+        LanguageId::Japanese => IDM_LANG_JAPANESE,
+        LanguageId::Korean => IDM_LANG_KOREAN,
+        LanguageId::SimplifiedChinese => IDM_LANG_SIMPLIFIED_CHINESE,
+        LanguageId::TraditionalChinese => IDM_LANG_TRADITIONAL_CHINESE,
+        LanguageId::Russian => IDM_LANG_RUSSIAN,
+        LanguageId::PortugueseBrazil => IDM_LANG_PORTUGUESE_BRAZIL,
+    }
+}
+
 fn apply_language_to_state(state: &mut AppState, language_override: Option<LanguageId>) {
     state.language_override = language_override;
     state.language = localization::resolve_language(language_override);
@@ -2464,6 +2774,9 @@ fn version_action_label(strings: Strings, status: &UpdateStatus) -> String {
 }
 
 fn begin_update_check(hwnd: HWND, interactive: bool) {
+    if !crate::privacy::updates_enabled() {
+        return;
+    }
     let send_hwnd = SendHwnd::from_hwnd(hwnd);
     let strings = {
         let mut state = lock_state();
@@ -2547,6 +2860,9 @@ fn begin_update_check(hwnd: HWND, interactive: bool) {
 }
 
 fn begin_update_apply(hwnd: HWND, release: ReleaseDescriptor) {
+    if !crate::privacy::updates_enabled() {
+        return;
+    }
     let send_hwnd = SendHwnd::from_hwnd(hwnd);
     let strings = {
         let mut state = lock_state();
@@ -2779,7 +3095,7 @@ fn migrate_legacy_startup_entry() {
     }
 
     if should_write_migrated_startup(legacy_exists, current_exists) {
-        set_startup_enabled(true);
+        let _ = set_startup_enabled(true);
     }
 
     if read_startup_value(STARTUP_REGISTRY_KEY).is_some() {
@@ -2792,20 +3108,33 @@ fn should_write_migrated_startup(legacy_exists: bool, current_exists: bool) -> b
     legacy_exists && !current_exists
 }
 
-fn set_startup_enabled(enable: bool) {
+fn set_startup_enabled(enable: bool) -> bool {
     unsafe {
         let path = native_interop::wide_str(STARTUP_REGISTRY_PATH);
-
         let mut hkey = HKEY::default();
-        let result = RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            PCWSTR::from_raw(path.as_ptr()),
-            0,
-            KEY_SET_VALUE,
-            &mut hkey,
-        );
+        let result = if enable {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(path.as_ptr()),
+                0,
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
+        } else {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(path.as_ptr()),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
         if result.is_err() {
-            return;
+            return !enable && result == ERROR_FILE_NOT_FOUND;
         }
 
         let key_name = native_interop::wide_str(STARTUP_REGISTRY_KEY);
@@ -2824,21 +3153,31 @@ fn set_startup_enabled(enable: bool) {
                         command.as_ptr() as *const u8,
                         command.len() * 2,
                     )),
-                );
-            }
+                )
+                .is_ok()
+            })
         } else {
-            let _ = RegDeleteValueW(hkey, PCWSTR::from_raw(key_name.as_ptr()));
+            let removed = RegDeleteValueW(hkey, PCWSTR::from_raw(key_name.as_ptr()));
             let legacy_key_name = native_interop::wide_str(LEGACY_STARTUP_REGISTRY_KEY);
-            let _ = RegDeleteValueW(hkey, PCWSTR::from_raw(legacy_key_name.as_ptr()));
-        }
+            let legacy_removed = RegDeleteValueW(hkey, PCWSTR::from_raw(legacy_key_name.as_ptr()));
+            [removed, legacy_removed]
+                .into_iter()
+                .all(|result| result.is_ok() || result == ERROR_FILE_NOT_FOUND)
+        };
 
         let _ = RegCloseKey(hkey);
+        written
+            && if enable {
+                startup_status() != StartupStatus::Off
+            } else {
+                read_startup_value(STARTUP_REGISTRY_KEY).is_none()
+            }
     }
 }
 
 // Dimensions matching the C# version
 const SEGMENT_W: i32 = 10;
-const SEGMENT_H: i32 = 13;
+const MULTI_PROVIDER_SEGMENT_W: i32 = 8;
 const SEGMENT_GAP: i32 = 1;
 const SEGMENT_COUNT: i32 = 10;
 
@@ -3816,10 +4155,12 @@ pub fn run() {
                 antigravity_session_text: "--".to_string(),
                 antigravity_weekly_percent: 0.0,
                 antigravity_weekly_text: "--".to_string(),
-                claude_code_available,
                 show_claude_code: settings.show_claude_code,
                 show_codex: settings.show_codex,
                 show_antigravity: settings.show_antigravity,
+                antigravity_quota_group: settings.antigravity_quota_group,
+                antigravity_groups: Vec::new(),
+
                 show_session_window: settings.show_session_window,
                 show_weekly_window: settings.show_weekly_window,
                 show_drag_handle: settings.show_drag_handle,
@@ -3830,6 +4171,11 @@ pub fn run() {
                 credit_value_mode: CreditValueMode::from_setting(&settings.credit_value_mode),
                 alert_thresholds_percent: settings.alert_thresholds_percent.unwrap_or_default(),
                 notified_quota_windows: settings.notified_quota_windows.into_iter().collect(),
+                notify_on_reset: settings.notify_on_reset,
+                reset_observations: settings.reset_observations,
+                mcp_enabled: settings.mcp_server_enabled,
+                mcp_port: settings.mcp_port,
+                mcp_unavailable: false,
                 data: None,
                 provider_health: Default::default(),
                 provider_generation: 0,
@@ -3865,6 +4211,9 @@ pub fn run() {
         // Try to embed in taskbar
         if attach_to_preferred_taskbar(hwnd) {
             embedded = true;
+        } else {
+            // During login Explorer may create its taskbar after this app starts.
+            SetTimer(hwnd, TIMER_TASKBAR_RETRY, 2_000, None);
         }
 
         // If not embedded, fall back to topmost popup with SetLayeredWindowAttributes
@@ -3949,9 +4298,11 @@ pub fn run() {
 
         // Message loop
         let mut msg = MSG::default();
-        while GetMessageW(&mut msg, HWND::default(), 0, 0).as_bool() {
-            let _ = TranslateMessage(&msg);
-            DispatchMessageW(&msg);
+        while GetMessageW(&mut msg, HWND::default(), 0, 0).0 > 0 {
+            if !settings_window::handle_dialog_message(&msg) {
+                let _ = TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
         codex_mcp::stop();
     }
@@ -4030,6 +4381,27 @@ fn render_layered() {
             ),
             None => return,
         }
+    }
+}
+
+fn render_layered() {
+    let needs_resize = {
+        let state = lock_state();
+        state.as_ref().is_some_and(|s| unsafe {
+            let mut rect = RECT::default();
+            GetClientRect(s.hwnd.to_hwnd(), &mut rect).is_ok()
+                && rect.right - rect.left != total_widget_width_for_state(s)
+        })
+    };
+    if needs_resize {
+        position_at_taskbar();
+    }
+    update_quota_tooltips();
+
+    let (hwnd_val, embedded, content) = {
+        let state = lock_state();
+        let Some(s) = state.as_ref() else { return };
+        (s.hwnd, s.embedded, WidgetContent::from_state(s))
     };
 
     let hwnd = hwnd_val.to_hwnd();
@@ -4188,7 +4560,7 @@ fn render_layered() {
             AlphaFormat: 1, // AC_SRC_ALPHA
         };
 
-        let _ = UpdateLayeredWindow(
+        let rendered = UpdateLayeredWindow(
             hwnd,
             screen_dc,
             None,
@@ -4199,12 +4571,30 @@ fn render_layered() {
             Some(&blend),
             ULW_ALPHA,
         );
+        if let Err(error) = rendered {
+            diagnose::log_error("UpdateLayeredWindow failed", error);
+        }
 
         // Cleanup
         SelectObject(mem_dc, old_bmp);
         let _ = DeleteObject(dib);
         let _ = DeleteDC(mem_dc);
         ReleaseDC(hwnd, screen_dc);
+    }
+}
+
+fn apply_widget_alpha(pixels: &mut [u32], appearance: Appearance, system_dark: bool) {
+    let (background, _, _) = appearance_colors(appearance, system_dark);
+    let background =
+        u32::from(background.r) << 16 | u32::from(background.g) << 8 | u32::from(background.b);
+    for pixel in pixels {
+        let rgb = *pixel & 0x00FFFFFF;
+        // System mode uses the underlying taskbar for the backdrop.
+        *pixel = if appearance.palette == Palette::System && rgb == background {
+            0x01000000
+        } else {
+            rgb | 0xFF000000
+        };
     }
 }
 
@@ -4283,6 +4673,7 @@ fn paint_content(
         let (credit_header_width, credit_value_width) =
             credit_layout_widths(strings, layout_credit_text);
 
+    unsafe {
         let client_rect = RECT {
             left: 0,
             top: 0,
@@ -4504,7 +4895,7 @@ fn poll_error_display_label(error: poller::PollError, language: LanguageId) -> &
                 "NET"
             }
         }
-        poller::PollError::RateLimited => {
+        poller::PollError::RateLimited(_) => {
             if language == LanguageId::SimplifiedChinese {
                 "限流"
             } else {
@@ -5574,6 +5965,28 @@ unsafe extern "system" fn on_tray_location_changed(
     }
 }
 
+fn recover_polling(hwnd: HWND, network: bool) {
+    let accepted = {
+        let mut state = lock_state();
+        state.as_mut().is_some_and(|s| {
+            let now = Instant::now();
+            if !s.recovery_debounce.accept(network, now) {
+                return false;
+            }
+            s.monitor.force(now, false);
+            true
+        })
+    };
+    if accepted {
+        diagnose::log(if network {
+            "network restored: refreshing providers"
+        } else {
+            "system resumed: refreshing providers"
+        });
+        start_poll(SendHwnd::from_hwnd(hwnd), true);
+    }
+}
+
 /// Main window procedure
 unsafe extern "system" fn wnd_proc(
     hwnd: HWND,
@@ -5657,6 +6070,9 @@ unsafe extern "system" fn wnd_proc(
                 refresh_taskbar_selection(hwnd);
             }
             refresh_dpi();
+            if msg == WM_DISPLAYCHANGE {
+                refresh_taskbar_selection(hwnd);
+            }
             position_at_taskbar();
             render_layered();
             LRESULT(0)
@@ -5709,6 +6125,9 @@ unsafe extern "system" fn wnd_proc(
                     }
                     render_layered();
                     schedule_countdown_timer();
+                    if changed {
+                        sync_tray_icons(hwnd);
+                    }
                 }
                 TIMER_RESUME_RECOVERY => {
                     let _ = KillTimer(hwnd, TIMER_RESUME_RECOVERY);
@@ -5912,10 +6331,12 @@ unsafe extern "system" fn wnd_proc(
                             pt,
                             drag_start_client_x,
                         );
-                        {
+                        if attach_to_taskbar(hwnd, target_taskbar, target_index) {
                             let mut state = lock_state();
                             if let Some(s) = state.as_mut() {
                                 s.tray_offset = new_offset;
+                                s.monitor_device =
+                                    native_interop::taskbar_monitor_device(&target_taskbar);
                             }
                         }
                         if attach_to_taskbar(hwnd, target_index, true) {
@@ -5948,6 +6369,7 @@ unsafe extern "system" fn wnd_proc(
                     spawn_poll(SendHwnd::from_hwnd(hwnd), PollTrigger::Manual);
                     render_layered();
                 }
+                IDM_SETTINGS => settings_window::show(hwnd),
                 IDM_VERSION_ACTION => {
                     let release = {
                         let state = lock_state();
@@ -6019,7 +6441,18 @@ unsafe extern "system" fn wnd_proc(
                 }
                 IDM_OPEN_LOG_FILE => open_log_file(hwnd),
                 IDM_START_WITH_WINDOWS => {
-                    set_startup_enabled(!is_startup_enabled());
+                    let enable = startup_status() != StartupStatus::Enabled;
+                    STARTUP_WRITE_FAILED.store(!set_startup_enabled(enable), Ordering::Relaxed);
+                }
+                IDM_WINDOWS_STARTUP_SETTINGS => {
+                    let _ = ShellExecuteW(
+                        hwnd,
+                        w!("open"),
+                        w!("ms-settings:startupapps"),
+                        None,
+                        None,
+                        SW_SHOWNORMAL,
+                    );
                 }
                 IDM_FREQ_ADAPTIVE | IDM_FREQ_30SEC | IDM_FREQ_1MIN | IDM_FREQ_5MIN
                 | IDM_FREQ_15MIN | IDM_FREQ_1HOUR => {
@@ -6326,11 +6759,7 @@ unsafe extern "system" fn wnd_proc(
                         if let Some(s) = state.as_mut() {
                             match id {
                                 IDM_MODEL_CLAUDE_CODE => {
-                                    if s.claude_code_available
-                                        && (s.show_codex
-                                            || s.show_antigravity
-                                            || !s.show_claude_code)
-                                    {
+                                    if s.show_codex || s.show_antigravity || !s.show_claude_code {
                                         s.show_claude_code = !s.show_claude_code;
                                     }
                                 }
@@ -6391,33 +6820,23 @@ unsafe extern "system" fn wnd_proc(
                     sync_tray_icons(hwnd);
                     spawn_poll(SendHwnd::from_hwnd(hwnd), PollTrigger::Reconfigure);
                 }
-                IDM_LANG_SYSTEM
-                | IDM_LANG_ENGLISH
-                | IDM_LANG_DUTCH
-                | IDM_LANG_SPANISH
-                | IDM_LANG_FRENCH
-                | IDM_LANG_GERMAN
-                | IDM_LANG_JAPANESE
-                | IDM_LANG_KOREAN
-                | IDM_LANG_SIMPLIFIED_CHINESE
-                | IDM_LANG_TRADITIONAL_CHINESE
-                | IDM_LANG_RUSSIAN
-                | IDM_LANG_PORTUGUESE_BRAZIL => {
-                    let language_override = match id {
-                        IDM_LANG_SYSTEM => None,
-                        IDM_LANG_ENGLISH => Some(LanguageId::English),
-                        IDM_LANG_DUTCH => Some(LanguageId::Dutch),
-                        IDM_LANG_SPANISH => Some(LanguageId::Spanish),
-                        IDM_LANG_FRENCH => Some(LanguageId::French),
-                        IDM_LANG_GERMAN => Some(LanguageId::German),
-                        IDM_LANG_JAPANESE => Some(LanguageId::Japanese),
-                        IDM_LANG_KOREAN => Some(LanguageId::Korean),
-                        IDM_LANG_SIMPLIFIED_CHINESE => Some(LanguageId::SimplifiedChinese),
-                        IDM_LANG_TRADITIONAL_CHINESE => Some(LanguageId::TraditionalChinese),
-                        IDM_LANG_RUSSIAN => Some(LanguageId::Russian),
-                        IDM_LANG_PORTUGUESE_BRAZIL => Some(LanguageId::PortugueseBrazil),
-                        _ => None,
-                    };
+                IDM_QUOTA_USED | IDM_QUOTA_REMAINING => {
+                    if let Some(s) = lock_state().as_mut() {
+                        s.quota_display_mode = if id == IDM_QUOTA_USED {
+                            QuotaDisplayMode::Used
+                        } else {
+                            QuotaDisplayMode::Remaining
+                        };
+                        refresh_usage_texts(s);
+                    }
+                    save_state_settings();
+                    render_layered();
+                    sync_tray_icons(hwnd);
+                }
+                id if (IDM_LANG_SYSTEM..=IDM_LANG_ITALIAN).contains(&id) => {
+                    let language_override = LanguageId::ALL
+                        .into_iter()
+                        .find(|&language| language_command(language) == id);
                     {
                         let mut state = lock_state();
                         if let Some(s) = state.as_mut() {
@@ -6447,7 +6866,18 @@ unsafe extern "system" fn wnd_proc(
             }
             LRESULT(0)
         }
+        WM_CLOSE => {
+            // The updater also closes the window through this message.
+            EXIT_REQUESTED.store(true, Ordering::Relaxed);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
         WM_DESTROY => {
+            let watch = {
+                let mut state = lock_state();
+                state.as_mut().and_then(|s| s.recovery_watch.take())
+            };
+            drop(watch);
+            quota_tooltip::clear();
             let hook = {
                 let state = lock_state();
                 state.as_ref().and_then(|s| s.win_event_hook)
@@ -6556,6 +6986,11 @@ fn open_log_file(hwnd: HWND) {
 }
 
 fn show_context_menu(hwnd: HWND) {
+    let (strings, widget_visible) = {
+        let state = lock_state();
+        let Some(s) = state.as_ref() else { return };
+        (s.language.strings(), s.widget_visible)
+    };
     unsafe {
         let (
             current_interval,
@@ -7388,9 +7823,12 @@ fn show_context_menu(hwnd: HWND) {
         let exit_str = native_interop::wide_str(strings.exit);
         let _ = AppendMenuW(
             menu,
-            MENU_ITEM_FLAGS(0),
-            2,
-            PCWSTR::from_raw(exit_str.as_ptr()),
+            TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            point.x,
+            point.y,
+            0,
+            hwnd,
+            None,
         );
 
         // Menus follow the widget's palette, like the hover popup.
@@ -7400,6 +7838,9 @@ fn show_context_menu(hwnd: HWND) {
         let _ = SetForegroundWindow(hwnd);
         let _ = TrackPopupMenu(menu, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, None);
         let _ = DestroyMenu(menu);
+        if command.0 != 0 {
+            let _ = PostMessageW(hwnd, WM_COMMAND, WPARAM(command.0 as usize), LPARAM(0));
+        }
     }
 }
 
@@ -7890,6 +8331,7 @@ fn draw_usage_bar(
     y: i32,
     row_height: i32,
     segment_count: i32,
+    bar_width: i32,
     percent: f64,
     text: &str,
     appearance: &Appearance,
@@ -7985,6 +8427,9 @@ fn draw_usage_bar(
     }
     cell
 }
+
+#[path = "appearance_preview.rs"]
+mod appearance_preview;
 
 #[cfg(test)]
 mod tests {
@@ -8551,7 +8996,7 @@ mod tests {
         );
         assert_eq!(
             poll_error_display_label(
-                poller::PollError::RateLimited,
+                poller::PollError::RateLimited(None),
                 LanguageId::SimplifiedChinese,
             ),
             "限流"
@@ -8564,6 +9009,56 @@ mod tests {
             poll_error_display_label(poller::PollError::RequestFailed, LanguageId::English),
             "ERR"
         );
+    }
+
+    #[test]
+    fn left_anchor_is_stable_across_tray_width_widget_size_and_monitor_changes() {
+        for left in [0, -2560, 2560] {
+            for tray_width in [1600, 1800, 2000] {
+                for widget_width in [480, 606, 970] {
+                    assert_eq!(
+                        compute_anchor_x(left, left + tray_width, widget_width, 321, true),
+                        left
+                    );
+                }
+            }
+        }
+        assert_eq!(compute_anchor_x(0, 300, 606, 321, true), 0);
+        assert_eq!(compute_anchor_x(0, 2000, 606, 321, false), 1073);
+    }
+
+    #[test]
+    fn left_anchor_setting_round_trips_without_changing_manual_position() {
+        let mut settings = SettingsFile {
+            tray_offset: 321,
+            anchor_left: true,
+            ..SettingsFile::default()
+        };
+        let json = serde_json::to_string(&settings).unwrap();
+        settings = serde_json::from_str(&json).unwrap();
+        assert!(settings.anchor_left);
+        assert_eq!(settings.tray_offset, 321);
+        let legacy: SettingsFile = serde_json::from_str("{}").unwrap();
+        assert!(!legacy.anchor_left);
+    }
+
+    #[test]
+    fn startup_recognizes_quoted_commands_and_legacy_unquoted_paths() {
+        let path = r"C:\Program Files\Codex Usage\codex-usage.exe";
+        assert!(startup_command_matches(&format!("\"{path}\""), path));
+        assert!(startup_command_matches(path, path));
+        assert!(!startup_command_matches(r"C:\Other\codex-usage.exe", path));
+    }
+
+    #[test]
+    fn invalid_poll_intervals_cannot_create_a_busy_timer() {
+        for interval in [0, 1, u32::MAX] {
+            let settings = normalize_settings(SettingsFile {
+                poll_interval_ms: interval,
+                ..SettingsFile::default()
+            });
+            assert_eq!(settings.poll_interval_ms, POLL_15_MIN);
+        }
     }
 
     #[test]
@@ -11587,5 +12082,47 @@ mod appearance_tests {
         }
         CURRENT_DPI.store(96, Ordering::Relaxed);
         set_widget_font(&Appearance::default());
+    }
+    #[test]
+    fn mcp_server_is_opt_in_and_keeps_older_settings_compatible() {
+        let older: SettingsFile = serde_json::from_str(r#"{"show_codex":true}"#).unwrap();
+        assert!(!older.mcp_server_enabled);
+        assert_eq!(mcp_port(older.mcp_port), mcp_server::DEFAULT_PORT);
+        let saved = serde_json::to_value(&older).unwrap();
+        assert_eq!(saved["mcp_server_enabled"], false);
+        assert!(saved.get("mcp_port").is_none());
+
+        let custom: SettingsFile =
+            serde_json::from_str(r#"{"mcp_server_enabled":true,"mcp_port":47000}"#).unwrap();
+        assert!(custom.mcp_server_enabled);
+        assert_eq!(mcp_port(custom.mcp_port), 47000);
+        // Privileged or zero ports fall back to the default.
+        assert_eq!(mcp_port(Some(80)), mcp_server::DEFAULT_PORT);
+        assert_eq!(mcp_port(Some(0)), mcp_server::DEFAULT_PORT);
+        assert!(mcp_settings_hint(LanguageId::English, true, 47000).contains("47000"));
+    }
+    #[test]
+    fn hiding_provider_logos_reclaims_their_columns() {
+        let original = Appearance::default();
+        let hidden = Appearance {
+            hide_provider_logos: true,
+            ..original
+        };
+        let regular = total_widget_width_for(2, LanguageId::SimplifiedChinese, original);
+        let without_logos = total_widget_width_for(2, LanguageId::SimplifiedChinese, hidden);
+        assert_eq!(regular - without_logos, 2 * provider_mark_width(original));
+        assert_eq!(provider_mark_width(hidden), 0);
+    }
+
+    #[test]
+    fn italian_is_selectable_and_settings_round_trip() {
+        let italian = LanguageId::from_code("it-IT").unwrap();
+        assert_eq!(italian, LanguageId::Italian);
+        assert!(LanguageId::ALL.contains(&italian));
+        assert_eq!(italian.native_name(), "Italiano");
+        let saved: SettingsFile =
+            serde_json::from_str(r#"{"language":"it","quota_display_mode":"remaining"}"#).unwrap();
+        assert_eq!(saved.quota_display_mode, Some(QuotaDisplayMode::Remaining));
+        assert_eq!(serde_json::to_value(saved).unwrap()["language"], "it");
     }
 }

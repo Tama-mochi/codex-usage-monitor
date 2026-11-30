@@ -110,7 +110,7 @@ This fork updates only from [veredis/codex-usage-monitor](https://github.com/ver
 
 ## Reset local position without deleting settings
 
-Right-click the taskbar component and choose **Settings > Reset Position**. Settings are stored at `%APPDATA%\CodexUsage\settings.json`.
+If **Start with Windows** was enabled but Codex Usage did not launch after signing in, check whether Windows disabled the entry in **Settings → Apps → Startup**. Open **Codex Usage → Settings → General**: when the entry is blocked by Windows, the **Start with Windows** row displays a warning and an **Open Startup apps** button that opens Windows Startup settings directly.
 
 ## Reinstall while preserving settings
 

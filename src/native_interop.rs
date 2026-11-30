@@ -23,7 +23,6 @@ pub const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
 // Timer IDs
 pub const TIMER_POLL: usize = 1;
 pub const TIMER_COUNTDOWN: usize = 2;
-pub const TIMER_RESET_POLL: usize = 3;
 pub const TIMER_UPDATE_CHECK: usize = 4;
 pub const TIMER_CREDENTIAL_WATCH: usize = 5;
 pub const TIMER_LAYOUT_RECONCILE: usize = 6;
@@ -341,23 +340,165 @@ pub fn get_window_rect_safe(hwnd: HWND) -> Option<RECT> {
     }
 }
 
-/// Embed our window as a child of the taskbar
-pub fn embed_in_taskbar(hwnd: HWND, taskbar_hwnd: HWND) {
+/// Embed the widget or move its existing layered child to another taskbar.
+pub fn embed_in_taskbar(hwnd: HWND, taskbar_hwnd: HWND) -> bool {
     unsafe {
-        // Preserve existing extended style, add tool window + no activate
-        let ex_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
-        let _ = SetWindowLongW(
-            hwnd,
-            GWL_EXSTYLE,
-            ex_style | WS_EX_TOOLWINDOW.0 as i32 | WS_EX_NOACTIVATE.0 as i32,
-        );
-
-        // Change from popup to child
+        if !IsWindow(hwnd).as_bool() || !IsWindow(taskbar_hwnd).as_bool() {
+            return false;
+        }
         let style = GetWindowLongW(hwnd, GWL_STYLE) as u32;
-        let new_style = (style & !WS_POPUP_STYLE) | WS_CHILD_STYLE | WS_CLIPSIBLINGS_STYLE;
-        let _ = SetWindowLongW(hwnd, GWL_STYLE, new_style as i32);
-
+        let is_child = style & WS_CHILD_STYLE != 0;
+        if is_child && GetParent(hwnd).ok() == Some(taskbar_hwnd) {
+            return true;
+        }
+        let extended_style = GetWindowLongW(hwnd, GWL_EXSTYLE);
+        if !is_child {
+            // Only the startup popup can be in SetLayeredWindowAttributes mode.
+            // Keep an existing child's UpdateLayeredWindow surface across SetParent.
+            if extended_style & WS_EX_LAYERED.0 as i32 != 0 {
+                let _ = SetWindowLongW(
+                    hwnd,
+                    GWL_EXSTYLE,
+                    extended_style & !(WS_EX_LAYERED.0 as i32),
+                );
+            }
+            let _ = SetWindowLongW(
+                hwnd,
+                GWL_EXSTYLE,
+                extended_style | WS_EX_TOOLWINDOW.0 as i32 | WS_EX_NOACTIVATE.0 as i32,
+            );
+            let child_style = (style & !WS_POPUP_STYLE) | WS_CHILD_STYLE | WS_CLIPSIBLINGS_STYLE;
+            let _ = SetWindowLongW(hwnd, GWL_STYLE, child_style as i32);
+        }
+        // GetParent verifies the attachment even when the previous parent was null.
         let _ = SetParent(hwnd, taskbar_hwnd);
+        if GetParent(hwnd).ok() == Some(taskbar_hwnd) {
+            return true;
+        }
+        if !is_child {
+            let _ = SetWindowLongW(hwnd, GWL_STYLE, style as i32);
+            let _ = SetWindowLongW(hwnd, GWL_EXSTYLE, extended_style);
+            if extended_style & WS_EX_LAYERED.0 as i32 != 0 {
+                let _ = SetLayeredWindowAttributes(
+                    hwnd,
+                    windows::Win32::Foundation::COLORREF(0),
+                    255,
+                    LWA_ALPHA,
+                );
+            }
+        }
+        false
+    }
+}
+
+#[cfg(test)]
+mod attachment_tests {
+    use super::*;
+    use windows::core::w;
+    use windows::Win32::Foundation::{COLORREF, POINT, SIZE};
+    use windows::Win32::Graphics::Gdi::*;
+
+    #[test]
+    fn startup_popup_and_repeatedly_reattached_child_can_render() {
+        unsafe {
+            let parent = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("attachment-test"),
+                WS_POPUP,
+                0,
+                0,
+                20,
+                20,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let second_parent = CreateWindowExW(
+                WINDOW_EX_STYLE(0),
+                w!("STATIC"),
+                w!("second-taskbar-test"),
+                WS_POPUP,
+                48,
+                0,
+                20,
+                20,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            let child = CreateWindowExW(
+                WS_EX_LAYERED,
+                w!("STATIC"),
+                w!("widget-test"),
+                WS_POPUP,
+                0,
+                0,
+                2,
+                2,
+                None,
+                None,
+                None,
+                None,
+            )
+            .unwrap();
+            SetLayeredWindowAttributes(child, COLORREF(0), 255, LWA_ALPHA).unwrap();
+            let dc = CreateCompatibleDC(None);
+            let info = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: 40,
+                    biWidth: 2,
+                    biHeight: -2,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let mut bits = std::ptr::null_mut();
+            let bitmap = CreateDIBSection(dc, &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            std::slice::from_raw_parts_mut(bits as *mut u32, 4).fill(0xffffffff);
+            let old = SelectObject(dc, bitmap);
+            let point = POINT { x: 0, y: 0 };
+            let size = SIZE { cx: 2, cy: 2 };
+            let blend = BLENDFUNCTION {
+                BlendOp: AC_SRC_OVER as u8,
+                SourceConstantAlpha: 255,
+                AlphaFormat: AC_SRC_ALPHA as u8,
+                ..Default::default()
+            };
+            for target in [parent, second_parent, parent, second_parent] {
+                assert!(embed_in_taskbar(child, target));
+                assert_eq!(GetParent(child).unwrap(), target);
+                UpdateLayeredWindow(
+                    child,
+                    None,
+                    Some(&point),
+                    Some(&size),
+                    dc,
+                    Some(&point),
+                    COLORREF(0),
+                    Some(&blend),
+                    ULW_ALPHA,
+                )
+                .expect("the widget must repaint after every reattachment");
+            }
+            assert!(!embed_in_taskbar(child, HWND::default()));
+            assert_eq!(GetParent(child).unwrap(), second_parent);
+            let _ = SelectObject(dc, old);
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            DestroyWindow(second_parent).unwrap();
+            assert!(
+                !IsWindow(child).as_bool(),
+                "removing the host also destroys its child"
+            );
+            DestroyWindow(parent).unwrap();
+        }
     }
 }
 
