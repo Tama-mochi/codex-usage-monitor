@@ -50,6 +50,18 @@ struct GitHubAsset {
     browser_download_url: String,
 }
 
+fn require_update_permission(enabled: bool) -> Result<(), String> {
+    if enabled {
+        Ok(())
+    } else {
+        Err("Updates are disabled by settings or policy.".to_owned())
+    }
+}
+
+fn require_updates_enabled() -> Result<(), String> {
+    require_update_permission(crate::privacy::updates_enabled())
+}
+
 pub fn handle_cli_mode(args: &[String]) -> Option<i32> {
     if args.get(1).map(String::as_str) == Some("--check-update-policy") {
         // The WinGet child invokes this after waiting for the parent. Use the
