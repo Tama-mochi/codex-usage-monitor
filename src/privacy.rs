@@ -27,7 +27,7 @@ pub const fn default_updates_enabled() -> bool {
     true
 }
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Deserialize, serde::Serialize, PartialEq, Eq)]
 pub struct Preferences {
     #[serde(default = "default_passive_monitoring")]
     pub passive_monitoring: bool,

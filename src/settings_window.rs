@@ -164,6 +164,7 @@ enum Row {
     Section(String),
     Preview {
         appearance: Appearance,
+        bar_color: Option<String>,
         system_dark: bool,
     },
     Check {
@@ -261,7 +262,6 @@ fn service_status(
         LanguageId::Spanish => ("Sesión no iniciada", "Vuelve a iniciar sesión"),
         LanguageId::French => ("Non connecté", "Reconnectez-vous"),
         LanguageId::German => ("Nicht angemeldet", "Erneut anmelden"),
-        LanguageId::Italian => ("Accesso non effettuato", "Accedi di nuovo"),
         LanguageId::Japanese => ("未ログイン", "再ログインが必要"),
         LanguageId::Korean => ("로그인 안 됨", "다시 로그인 필요"),
         LanguageId::SimplifiedChinese => ("未登录", "需重新登录"),
@@ -368,13 +368,6 @@ fn page_titles(language: LanguageId) -> [&'static str; 5] {
             "Hinweise",
             "Datenschutz & Updates",
         ],
-        LanguageId::Italian => [
-            "Generali",
-            "Utilizzo",
-            "Aspetto",
-            "Avvisi",
-            "Privacy e aggiornamenti",
-        ],
         LanguageId::Japanese => ["一般", "使用量", "外観", "通知", "プライバシーと更新"],
         LanguageId::Korean => ["일반", "사용량", "모양", "알림", "개인정보 및 업데이트"],
         LanguageId::SimplifiedChinese => ["常规", "用量", "外观", "提醒", "隐私与更新"],
@@ -396,8 +389,37 @@ fn page_titles(language: LanguageId) -> [&'static str; 5] {
     }
 }
 
+/// A label this build adds beyond upstream's strings: Japanese and
+/// Simplified Chinese where given, English otherwise.
+fn tr(language: LanguageId, en: &'static str, ja: &'static str, zh: &'static str) -> &'static str {
+    match language {
+        LanguageId::Japanese => ja,
+        LanguageId::SimplifiedChinese => zh,
+        _ => en,
+    }
+}
+
+fn language_command(language: LanguageId) -> u16 {
+    match language {
+        LanguageId::English => IDM_LANG_ENGLISH,
+        LanguageId::Dutch => IDM_LANG_DUTCH,
+        LanguageId::Spanish => IDM_LANG_SPANISH,
+        LanguageId::French => IDM_LANG_FRENCH,
+        LanguageId::German => IDM_LANG_GERMAN,
+        LanguageId::Japanese => IDM_LANG_JAPANESE,
+        LanguageId::Korean => IDM_LANG_KOREAN,
+        LanguageId::SimplifiedChinese => IDM_LANG_SIMPLIFIED_CHINESE,
+        LanguageId::TraditionalChinese => IDM_LANG_TRADITIONAL_CHINESE,
+        LanguageId::Russian => IDM_LANG_RUSSIAN,
+        LanguageId::PortugueseBrazil => IDM_LANG_PORTUGUESE_BRAZIL,
+    }
+}
+
+/// Every control sends the same command as the matching right-click menu
+/// item, so the window changes settings exactly the way the menu does.
 fn rows(page: Page, s: &AppState) -> Vec<Row> {
     let strings = s.language.strings();
+    let lang = s.language;
     match page {
         Page::General => {
             let mut values = vec![(IDM_LANG_SYSTEM, strings.system_default)];
@@ -424,31 +446,6 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
             let selected_display = taskbars
                 .iter()
                 .position(|bar| Some(bar.hwnd) == s.taskbar_hwnd);
-            let startup = startup_status();
-            let startup_hint = if STARTUP_WRITE_FAILED.load(Ordering::Relaxed) {
-                Some(Hint::Warning(strings.startup_write_failed.into()))
-            } else if startup == StartupStatus::Blocked {
-                Some(Hint::Warning(strings.startup_disabled_by_windows.into()))
-            } else {
-                info(strings.start_with_windows_hint)
-            };
-            let startup_row = if startup == StartupStatus::Blocked {
-                action(
-                    strings.start_with_windows,
-                    startup_hint,
-                    vec![OptionItem::command(
-                        strings.open_startup_apps,
-                        IDM_WINDOWS_STARTUP_SETTINGS,
-                    )],
-                )
-            } else {
-                check(
-                    strings.start_with_windows,
-                    IDM_START_WITH_WINDOWS,
-                    startup == StartupStatus::Enabled,
-                )
-                .hint(startup_hint)
-            };
             let mut result = vec![
                 choice(
                     strings.settings_theme,
@@ -464,7 +461,12 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                     },
                 ),
                 choice(strings.language, &values, selected_language),
-                startup_row,
+                check(
+                    strings.start_with_windows,
+                    IDM_START_WITH_WINDOWS,
+                    is_startup_enabled(),
+                )
+                .hint(info(strings.start_with_windows_hint)),
                 section(strings.taskbar_widget_section),
                 check(
                     strings.show_widget,
@@ -472,8 +474,6 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                     s.widget_visible,
                 )
                 .hint(info(strings.show_widget_hint)),
-                check(strings.anchor_left, IDM_ANCHOR_LEFT, s.anchor_left)
-                    .hint(info(strings.anchor_left_hint)),
             ];
             if !taskbars.is_empty() {
                 let several = taskbars.len() > 1;
@@ -491,7 +491,12 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
             }
             result.push(action(
                 strings.widget_position,
-                info(strings.widget_position_hint),
+                info(tr(
+                    lang,
+                    "Drag the widget along the taskbar to move it.",
+                    "ウィジェットを左クリックしたまま左右にドラッグすると移動できます。",
+                    "按住小组件左右拖动即可移动。",
+                )),
                 vec![OptionItem::command(
                     strings.reset_position,
                     IDM_RESET_POSITION,
@@ -500,68 +505,64 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
             result
         }
         Page::Usage => {
-            let providers = [s.show_codex, s.show_claude_code, s.show_antigravity];
-            let count = providers.iter().filter(|enabled| **enabled).count();
-            let [claude, codex, antigravity] = &s.monitor.services;
-            let provider = |name: &str, id, monitored, error| {
-                let hint = match service_status(monitored, error, s.language) {
+            let enabled = [s.show_claude_code, s.show_codex, s.show_antigravity];
+            let count = enabled.iter().filter(|on| **on).count();
+            let provider = |name: &str, id, index: usize, available: bool| {
+                let monitored = enabled[index];
+                let error = s.provider_health[index].error;
+                let hint = match service_status(monitored, error, lang) {
                     Some(status) => Some(Hint::Warning(status.into())),
+                    None if !available => Some(Hint::Warning(
+                        tr(
+                            lang,
+                            "Claude Code CLI sign-in required",
+                            "Claude Code CLI へのログインが必要です",
+                            "需要登录 Claude Code CLI",
+                        )
+                        .into(),
+                    )),
                     None if monitored && count == 1 => info(strings.keep_one_service_hint),
                     None => None,
                 };
                 limited_check(name, id, monitored, !monitored || count > 1).hint(hint)
             };
-            let mut groups = vec![None];
-            groups.extend(
-                s.antigravity_groups
-                    .iter()
-                    .filter(|name| !name.eq_ignore_ascii_case(poller::GEMINI_QUOTA_GROUP))
-                    .take(MAX_QUOTA_GROUPS)
-                    .cloned()
-                    .map(Some),
-            );
-            if let Some(group) = &s.antigravity_quota_group {
-                if !groups.iter().any(|option| option.as_ref() == Some(group)) {
-                    groups.truncate(MAX_QUOTA_GROUPS);
-                    groups.push(Some(group.clone()));
-                }
-            }
-            let selected_group = groups
-                .iter()
-                .position(|group| group == &s.antigravity_quota_group)
-                .unwrap_or(0);
-            let group_items = groups
-                .into_iter()
-                .map(|group| OptionItem {
-                    label: group
-                        .as_deref()
-                        .unwrap_or(poller::GEMINI_QUOTA_GROUP)
-                        .into(),
-                    action: Some(Action::Group(group)),
-                    swatch: None,
+            let current_group = s.antigravity_quota_group.clone();
+            let groups = antigravity_group_choices(current_group.as_deref());
+            let mut group_items = vec![OptionItem {
+                label: tr(
+                    lang,
+                    "Auto (Gemini Models first)",
+                    "自動（Gemini Models を優先）",
+                    "自动（Gemini 模型优先）",
+                )
+                .into(),
+                action: Some(Action::Group(None)),
+                swatch: None,
+            }];
+            group_items.extend(groups.iter().map(|group| OptionItem {
+                label: group.clone(),
+                action: Some(Action::Group(Some(group.clone()))),
+                swatch: None,
+            }));
+            let selected_group = current_group
+                .as_deref()
+                .and_then(|current| {
+                    groups
+                        .iter()
+                        .position(|group| group.eq_ignore_ascii_case(current))
                 })
-                .collect();
+                .map_or(0, |index| index + 1);
             let one_window = info(strings.keep_one_quota_hint);
             vec![
                 section(strings.models),
-                provider(
-                    strings.codex_model,
-                    IDM_MODEL_CODEX,
-                    s.show_codex,
-                    codex.error,
-                ),
+                provider(strings.codex_model, IDM_MODEL_CODEX, 1, true),
                 provider(
                     strings.claude_code_model,
                     IDM_MODEL_CLAUDE_CODE,
-                    s.show_claude_code,
-                    claude.error,
+                    0,
+                    s.claude_code_available || s.show_claude_code,
                 ),
-                provider(
-                    strings.antigravity_model,
-                    IDM_MODEL_ANTIGRAVITY,
-                    s.show_antigravity,
-                    antigravity.error,
-                ),
+                provider(strings.antigravity_model, IDM_MODEL_ANTIGRAVITY, 2, true),
                 Row::Choice {
                     label: strings.antigravity_quota_group.into(),
                     items: group_items,
@@ -569,16 +570,34 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                     enabled: s.show_antigravity,
                     hint: info(strings.antigravity_quota_group_hint),
                 },
+                check(
+                    tr(
+                        lang,
+                        "Use Claude Desktop sign-in (read-only)",
+                        "Claude Desktop のサインインを使う（読み取り専用）",
+                        "使用 Claude Desktop 登录（只读）",
+                    ),
+                    IDM_CLAUDE_DESKTOP_SIGN_IN,
+                    s.claude_desktop_sign_in,
+                )
+                .hint(info(tr(
+                    lang,
+                    "Optional route that uses a stored credential directly; asks before enabling.",
+                    "保存済みの認証情報を直接使う任意の経路です。有効にする前に確認します。",
+                    "直接使用已保存凭据的可选途径；启用前会确认。",
+                ))),
                 section(strings.refresh_section),
                 choice(
                     strings.update_frequency,
                     &[
+                        (IDM_FREQ_30SEC, tr(lang, "30 seconds", "30秒", "30 秒")),
                         (IDM_FREQ_1MIN, strings.one_minute),
                         (IDM_FREQ_5MIN, strings.five_minutes),
                         (IDM_FREQ_15MIN, strings.fifteen_minutes),
                         (IDM_FREQ_1HOUR, strings.one_hour),
                     ],
                     match s.poll_interval_ms {
+                        POLL_30_SEC => IDM_FREQ_30SEC,
                         POLL_1_MIN => IDM_FREQ_1MIN,
                         POLL_5_MIN => IDM_FREQ_5MIN,
                         POLL_1_HOUR => IDM_FREQ_1HOUR,
@@ -587,10 +606,15 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                 ),
                 check(
                     strings.adaptive_refresh,
-                    IDM_ADAPTIVE_REFRESH,
-                    s.adaptive_refresh,
+                    IDM_FREQ_ADAPTIVE,
+                    s.adaptive_polling,
                 )
-                .hint(info(strings.adaptive_refresh_hint)),
+                .hint(info(tr(
+                    lang,
+                    "Every 5 minutes; every minute at 30% or less remaining, every 30 seconds at 10% or less",
+                    "通常は5分ごと。残り30%以下で1分ごと、10%以下で30秒ごとに更新します",
+                    "通常每 5 分钟；剩余 30% 以下每分钟，10% 以下每 30 秒更新",
+                ))),
                 section(strings.display_section),
                 limited_check(
                     strings.show_session_quota,
@@ -617,22 +641,86 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                 choice(
                     strings.quota_value,
                     &[
-                        (IDM_QUOTA_REMAINING, strings.quota_remaining),
-                        (IDM_QUOTA_USED, strings.quota_used),
+                        (
+                            IDM_USAGE_DISPLAY_MIXED,
+                            tr(lang, "Default (Mixed)", "既定（混在）", "默认（混合）"),
+                        ),
+                        (IDM_USAGE_DISPLAY_REMAINING, strings.quota_remaining),
+                        (IDM_USAGE_DISPLAY_USED, strings.quota_used),
                     ],
-                    if s.quota_display_mode == QuotaDisplayMode::Used {
-                        IDM_QUOTA_USED
-                    } else {
-                        IDM_QUOTA_REMAINING
+                    match s.usage_display {
+                        UsageDisplayMode::Mixed => IDM_USAGE_DISPLAY_MIXED,
+                        UsageDisplayMode::Remaining => IDM_USAGE_DISPLAY_REMAINING,
+                        UsageDisplayMode::Used => IDM_USAGE_DISPLAY_USED,
                     },
+                )
+                .hint(info(tr(
+                    lang,
+                    "Mixed shows Codex and Antigravity as remaining and Claude as used.",
+                    "混在は Codex と Antigravity を残量、Claude を使用量で表示します。",
+                    "混合：Codex 和 Antigravity 显示剩余，Claude 显示已用。",
+                ))),
+                section(strings.credit_display),
+                choice(
+                    strings.credit_display,
+                    &[
+                        (IDM_CREDIT_DISPLAY_ALWAYS, strings.credit_always),
+                        (IDM_CREDIT_DISPLAY_WHEN_NEEDED, strings.credit_when_needed),
+                        (IDM_CREDIT_DISPLAY_OFF, strings.credit_off),
+                    ],
+                    match s.credit_display {
+                        CreditDisplayMode::Always => IDM_CREDIT_DISPLAY_ALWAYS,
+                        CreditDisplayMode::WhenNeeded => IDM_CREDIT_DISPLAY_WHEN_NEEDED,
+                        CreditDisplayMode::Off => IDM_CREDIT_DISPLAY_OFF,
+                    },
+                ),
+                choice(
+                    tr(lang, "Credits position", "クレジットの位置", "积分位置"),
+                    &[
+                        (IDM_CREDIT_POSITION_LEFT, strings.credit_left),
+                        (IDM_CREDIT_POSITION_RIGHT, strings.credit_right),
+                    ],
+                    match s.credit_position {
+                        CreditPosition::Left => IDM_CREDIT_POSITION_LEFT,
+                        CreditPosition::Right => IDM_CREDIT_POSITION_RIGHT,
+                    },
+                ),
+                choice(
+                    tr(lang, "Credits value", "クレジットの表示単位", "积分显示"),
+                    &[
+                        (IDM_CREDIT_VALUE_CREDITS, strings.credits),
+                        (IDM_CREDIT_VALUE_USD, strings.credit_usd_estimate),
+                    ],
+                    match s.credit_value_mode {
+                        CreditValueMode::Credits => IDM_CREDIT_VALUE_CREDITS,
+                        CreditValueMode::UsdEstimate => IDM_CREDIT_VALUE_USD,
+                    },
+                ),
+                section(tr(lang, "Data sources", "取得経路", "数据来源")),
+                action(
+                    strings.status_details.trim_end_matches('…'),
+                    info(tr(
+                        lang,
+                        "Current source, last update, last error and every route's state. Official, model-free routes only by default.",
+                        "現在の取得経路・最終更新時刻・直前のエラーと各経路の状態を表示します。既定では公式かつモデル使用枠を消費しない経路だけを使います。",
+                        "显示当前来源、最后更新时间、最近错误和各途径状态。默认只使用官方且不消耗模型额度的途径。",
+                    )),
+                    vec![
+                        OptionItem::command(strings.status_details, IDM_STATUS_DETAILS),
+                        OptionItem::command(strings.open_log_file, IDM_OPEN_LOG_FILE),
+                    ],
                 ),
             ]
         }
         Page::Appearance => {
-            let a = s.appearance;
-            let mut result = vec![
+            let a = &s.appearance;
+            let provider_color = |provider| {
+                provider_bar_color(a, s.bar_color.as_deref(), provider, s.is_dark)
+            };
+            vec![
                 Row::Preview {
-                    appearance: a,
+                    appearance: a.clone(),
+                    bar_color: s.bar_color.clone(),
                     system_dark: s.is_dark,
                 },
                 section(strings.widget_style_section),
@@ -654,68 +742,39 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                     &[
                         (IDM_BAR_CONTINUOUS, strings.bar_continuous),
                         (IDM_BAR_SEGMENTED, strings.bar_segmented),
-                        (IDM_BAR_DOTS, strings.bar_dots),
-                        (IDM_BAR_BATTERY, strings.bar_battery),
                     ],
                     match a.bar_style {
                         BarStyle::Continuous => IDM_BAR_CONTINUOUS,
                         BarStyle::Segmented => IDM_BAR_SEGMENTED,
-                        BarStyle::Dots => IDM_BAR_DOTS,
-                        BarStyle::Battery => IDM_BAR_BATTERY,
                     },
                 ),
                 choice(
                     strings.bar_thickness,
                     &[
-                        (IDM_BAR_THIN, strings.bar_thin),
-                        (IDM_BAR_MEDIUM, strings.bar_medium),
-                        (IDM_BAR_THICK, strings.bar_thick),
+                        (IDM_BAR_STANDARD, strings.bar_medium),
+                        (IDM_BAR_SLIM, strings.bar_thin),
                     ],
                     match a.bar_thickness {
-                        BarThickness::Thin => IDM_BAR_THIN,
-                        BarThickness::Medium => IDM_BAR_MEDIUM,
-                        BarThickness::Thick => IDM_BAR_THICK,
+                        BarThickness::Standard => IDM_BAR_STANDARD,
+                        BarThickness::Slim => IDM_BAR_SLIM,
                     },
                 ),
                 choice(
                     strings.text_size,
                     &[
-                        (IDM_FONT_12, strings.text_12_px),
-                        (IDM_FONT_14, strings.text_14_px),
-                        (IDM_FONT_16, strings.text_16_px),
+                        (IDM_FONT_STANDARD, tr(lang, "Standard", "標準", "标准")),
+                        (IDM_FONT_LARGE, tr(lang, "Larger", "大きめ", "较大")),
                     ],
                     match a.font_size {
-                        FontSize::Px12 => IDM_FONT_12,
-                        FontSize::Px14 => IDM_FONT_14,
-                        FontSize::Px16 => IDM_FONT_16,
+                        FontSize::Standard => IDM_FONT_STANDARD,
+                        FontSize::Large => IDM_FONT_LARGE,
                     },
                 ),
                 check(
                     strings.show_provider_logos,
-                    IDM_PROVIDER_LOGOS,
-                    !a.hide_provider_logos,
+                    IDM_PROVIDER_ICONS,
+                    a.show_provider_icons,
                 ),
-                check(
-                    strings.show_period_labels,
-                    IDM_PERIOD_LABELS,
-                    !a.hide_period_labels,
-                ),
-                Row::Choice {
-                    label: strings.percentage_position.into(),
-                    items: vec![
-                        OptionItem::command(
-                            strings.percentage_outside_battery,
-                            IDM_PERCENT_OUTSIDE_BATTERY,
-                        ),
-                        OptionItem::command(
-                            strings.percentage_inside_battery,
-                            IDM_PERCENT_INSIDE_BATTERY,
-                        ),
-                    ],
-                    selected: usize::from(a.shows_percent_in_battery()),
-                    enabled: a.bar_style == BarStyle::Battery,
-                    hint: None,
-                },
                 choice(
                     strings.reset_time_display,
                     &[
@@ -726,134 +785,117 @@ fn rows(page: Page, s: &AppState) -> Vec<Row> {
                         ResetTimeDisplay::Countdown => IDM_RESET_COUNTDOWN,
                         ResetTimeDisplay::Clock => IDM_RESET_CLOCK,
                     },
-                ),
+                )
+                .hint(info(tr(
+                    lang,
+                    "Reset time: 5h shows the time, 7d the date",
+                    "リセット時刻では 5h は時刻、7d は日付だけを表示します",
+                    "重置时刻：5h 显示时刻，7d 显示日期",
+                ))),
                 section(strings.colors_section),
-                choice(
-                    strings.color_mode,
-                    &[
-                        (IDM_COLOR_BRAND, strings.color_brand),
-                        (IDM_COLOR_REMAINING, strings.color_remaining),
-                        (IDM_COLOR_SINGLE, strings.color_single),
+                action(
+                    tr(lang, "Bar colors", "バーの色", "进度条颜色"),
+                    info(tr(
+                        lang,
+                        "Pick a color for each service, or use the defaults or the Windows accent.",
+                        "サービスごとに色を選べます。既定の色や Windows のアクセントカラーにも戻せます。",
+                        "可为每个服务选择颜色，或使用默认颜色或 Windows 强调色。",
+                    )),
+                    vec![
+                        OptionItem::command("Claude…", IDM_COLOR_CLAUDE)
+                            .with_swatch(provider_color(crate::provider_icons::Provider::Claude)),
+                        OptionItem::command("Codex…", IDM_COLOR_CODEX)
+                            .with_swatch(provider_color(crate::provider_icons::Provider::Codex)),
+                        OptionItem::command("Antigravity…", IDM_COLOR_ANTIGRAVITY).with_swatch(
+                            provider_color(crate::provider_icons::Provider::Antigravity),
+                        ),
                     ],
-                    match a.color_mode {
-                        ColorMode::Brand => IDM_COLOR_BRAND,
-                        ColorMode::Remaining => IDM_COLOR_REMAINING,
-                        ColorMode::Single => IDM_COLOR_SINGLE,
-                    },
                 ),
-            ];
-            if a.color_mode == ColorMode::Single {
-                let mut selected = 0;
-                let items = SingleColor::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(index, color)| {
-                        if color == a.single_color {
-                            selected = index;
-                        }
-                        let name = match color {
-                            SingleColor::Glacier => strings.color_glacier,
-                            SingleColor::Lilac => strings.color_lilac,
-                            SingleColor::Clay => strings.color_clay,
-                            SingleColor::Rose => strings.color_rose,
-                            SingleColor::Neutral => strings.color_neutral,
-                        };
-                        OptionItem::command(name, IDM_SINGLE_COLOR_FIRST + index as u16)
-                            .with_swatch(color.bar(a.is_dark(s.is_dark)))
-                    })
-                    .collect();
-                result.push(Row::Choice {
-                    label: strings.single_color.into(),
-                    items,
-                    selected,
-                    enabled: true,
-                    hint: None,
-                });
-            }
-            result.extend([
+                action(
+                    tr(lang, "Shared colors", "共通の色", "统一颜色"),
+                    None,
+                    vec![
+                        OptionItem::command(
+                            tr(lang, "Default colors", "既定の色", "默认颜色"),
+                            IDM_COLORS_DEFAULT,
+                        ),
+                        OptionItem::command(
+                            tr(lang, "Windows accent", "Windows のアクセント", "Windows 强调色"),
+                            IDM_BAR_COLOR_WINDOWS_ACCENT,
+                        ),
+                        OptionItem::command(
+                            tr(lang, "One color…", "単色…", "单一颜色…"),
+                            IDM_BAR_COLOR_CUSTOM,
+                        ),
+                    ],
+                ),
                 section(strings.reset_section),
                 action(
                     strings.quick_looks,
                     info(strings.quick_looks_hint),
                     vec![
-                        OptionItem::command(strings.translucent_dark, IDM_APPEARANCE_RECOMMENDED),
-                        OptionItem::command(strings.restore_defaults, IDM_APPEARANCE_RESET),
+                        OptionItem::command(strings.translucent_dark, IDM_PROFILE_SOLID_DARK),
+                        OptionItem::command(
+                            tr(lang, "Taskbar blend", "タスクバーになじませる", "融入任务栏"),
+                            IDM_PROFILE_TASKBAR_BLEND,
+                        ),
                     ],
                 ),
+            ]
+        }
+        Page::Alerts => {
+            let threshold = |percent: u8, id: u16| {
+                check(
+                    strings
+                        .alert_remaining
+                        .replace("{percent}", &percent.to_string()),
+                    id,
+                    s.alert_thresholds_percent.contains(&percent),
+                )
+            };
+            let mut result = vec![action(
+                strings.low_quota_alert,
+                info(strings.low_quota_alert_hint),
+                vec![OptionItem::command(strings.alert_off, IDM_ALERT_OFF)],
+            )];
+            result.extend([
+                threshold(2, IDM_ALERT_2),
+                threshold(5, IDM_ALERT_5),
+                threshold(10, IDM_ALERT_10),
+                threshold(20, IDM_ALERT_20),
+                threshold(30, IDM_ALERT_30),
             ]);
             result
         }
-        Page::Alerts => {
-            let alert_10 = strings
-                .alert_remaining
-                .replace("{percent}", &10.to_string());
-            let alert_20 = strings
-                .alert_remaining
-                .replace("{percent}", &20.to_string());
-            let alert_30 = strings
-                .alert_remaining
-                .replace("{percent}", &30.to_string());
-            vec![
-                choice(
-                    strings.low_quota_alert,
-                    &[
-                        (IDM_ALERT_OFF, strings.alert_off),
-                        (IDM_ALERT_10, &alert_10),
-                        (IDM_ALERT_20, &alert_20),
-                        (IDM_ALERT_30, &alert_30),
-                    ],
-                    match s.alert_threshold_percent {
-                        10 => IDM_ALERT_10,
-                        20 => IDM_ALERT_20,
-                        30 => IDM_ALERT_30,
-                        _ => IDM_ALERT_OFF,
-                    },
+        Page::Privacy => vec![
+            section(strings.privacy_section),
+            check(
+                strings.local_mcp_server,
+                IDM_ENABLE_CODEX_MCP,
+                s.enable_codex_mcp,
+            )
+            .hint(info(
+                strings
+                    .mcp_server_hint
+                    .replace("{port}", &codex_mcp::MCP_PORT.to_string()),
+            )),
+            Row::Note(Hint::Info(
+                tr(
+                    lang,
+                    "Monitoring never spends model quota, API billing or credits. Unofficial routes stay off unless enabled in settings.json (route_policy).",
+                    "監視によってモデル使用枠・API課金・クレジットを消費することはありません。非公式の経路は settings.json の route_policy で有効にしない限りオフのままです。",
+                    "监控不会消耗模型额度、API 费用或积分。非官方途径默认关闭，除非在 settings.json 的 route_policy 中启用。",
                 )
-                .hint(info(strings.low_quota_alert_hint)),
-                check(strings.notify_on_reset, IDM_ALERT_RESET, s.notify_on_reset)
-                    .hint(info(strings.notify_on_reset_hint)),
-            ]
-        }
-        Page::Privacy => {
-            let policy = crate::privacy::policy();
-            let updates = crate::privacy::updates_enabled();
-            let port = mcp_port(s.mcp_port);
-            let mcp_hint = mcp_settings_hint(s.language, s.mcp_unavailable, port);
-            let mut result = vec![
-                section(strings.privacy_section),
-                limited_check(
-                    strings.passive_monitoring,
-                    IDM_PASSIVE_MONITORING,
-                    crate::privacy::passive_monitoring(),
-                    !policy.force_passive_monitoring,
-                )
-                .hint(info(strings.passive_monitoring_hint)),
-                check(strings.local_mcp_server, IDM_MCP_SERVER, s.mcp_enabled).hint(Some(
-                    if s.mcp_unavailable {
-                        Hint::Warning(mcp_hint)
-                    } else {
-                        Hint::Info(mcp_hint)
-                    },
-                )),
-            ];
-            if policy.force_passive_monitoring || policy.disable_updates {
-                result.push(Row::Note(Hint::Info(strings.managed_by_policy.into())));
-            }
-            result.push(section(strings.updates));
-            result.push(limited_check(
-                strings.allow_updates,
-                IDM_UPDATES_ENABLED,
-                updates,
-                !policy.disable_updates,
-            ));
-            result.push(version_row(s, updates));
-            result
-        }
+                .into(),
+            )),
+            section(strings.updates),
+            version_row(s),
+        ],
     }
 }
 
 /// The installed version, the update status, and the next update action.
-fn version_row(s: &AppState, updates: bool) -> Row {
+fn version_row(s: &AppState) -> Row {
     let strings = s.language.strings();
     let label = format!("Codex Usage v{}", env!("CARGO_PKG_VERSION"));
     let check = || {
@@ -862,31 +904,21 @@ fn version_row(s: &AppState, updates: bool) -> Row {
             IDM_VERSION_ACTION,
         )]
     };
-    if !updates {
-        return action(label, info(strings.update_checks_off), Vec::new());
-    }
     let (hint, buttons) = match &s.update_status {
         UpdateStatus::Idle => (None, check()),
         UpdateStatus::Checking => (info(strings.checking_for_updates), Vec::new()),
         UpdateStatus::Applying => (info(strings.applying_update), Vec::new()),
         UpdateStatus::UpToDate => (info(strings.up_to_date_short), check()),
         UpdateStatus::Available(release) => {
-            let button = match s.install_channel {
-                InstallChannel::Portable => {
-                    format!("{} v{}", strings.update_to, release.latest_version)
-                }
-                InstallChannel::Winget => format!(
-                    "{} v{}",
-                    localization::update_via_winget(s.language),
-                    release.latest_version
-                ),
-            };
             let available = strings
                 .version_available
                 .replace("{version}", &release.latest_version.to_string());
             (
                 Some(Hint::Warning(available)),
-                vec![OptionItem::command(button, IDM_VERSION_ACTION)],
+                vec![OptionItem::command(
+                    format!("{} v{}", strings.update_to, release.latest_version),
+                    IDM_VERSION_ACTION,
+                )],
             )
         }
     };
@@ -2172,9 +2204,10 @@ impl Drop for TransitionTrace {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 struct PreviewKey {
     appearance: Appearance,
+    bar_color: Option<String>,
     system_dark: bool,
     language: LanguageId,
     widget_dpi: u32,
@@ -3661,6 +3694,7 @@ impl Panel {
                 ),
                 Row::Preview {
                     appearance,
+                    bar_color,
                     system_dark,
                 } => {
                     draw_text(
@@ -3684,7 +3718,8 @@ impl Panel {
                             top: rect.top + self.px(34),
                             bottom: rect.bottom - self.px(12),
                         },
-                        *appearance,
+                        appearance.clone(),
+                        bar_color.clone(),
                         *system_dark,
                         language,
                     );
@@ -3842,6 +3877,7 @@ impl Panel {
         dc: HDC,
         area: RECT,
         appearance: Appearance,
+        bar_color: Option<String>,
         system_dark: bool,
         language: LanguageId,
     ) {
@@ -3850,21 +3886,23 @@ impl Panel {
             return;
         }
         let key = PreviewKey {
-            appearance,
+            appearance: appearance.clone(),
+            bar_color: bar_color.clone(),
             system_dark,
             language,
             widget_dpi: CURRENT_DPI.load(Ordering::Relaxed),
         };
         let mut cache = self.preview.borrow_mut();
         if cache.as_ref().is_none_or(|(cached, _)| *cached != key) {
-            let width = total_widget_width_for(3, language, appearance);
+            let width = settings_preview_width(&appearance, language);
             let height = sc(WIDGET_HEIGHT);
             *cache = Bitmap::new(width, height).map(|bitmap| {
-                appearance_preview::paint_sample(
+                paint_settings_preview(
                     bitmap.dc,
                     width,
                     height,
-                    appearance,
+                    &appearance,
+                    bar_color.as_deref(),
                     system_dark,
                     language,
                 );
@@ -5502,7 +5540,7 @@ mod tests {
         for error in [
             None,
             Some(PollError::NetworkUnavailable),
-            Some(PollError::RateLimited(None)),
+            Some(PollError::RateLimited),
             Some(PollError::ServerError),
             Some(PollError::RequestFailed),
         ] {
@@ -5559,266 +5597,95 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "set CODEX_SETTINGS_SNAPSHOT_DIR to render settings window snapshots"]
-    fn render_settings_snapshots() {
-        let dir = std::path::PathBuf::from(
-            std::env::var("CODEX_SETTINGS_SNAPSHOT_DIR").expect("snapshot directory"),
-        );
-        std::fs::create_dir_all(&dir).unwrap();
-
-        let save_bmp = |path: &std::path::Path, bitmap: &Bitmap| unsafe {
-            let pixels = bitmap.pixels();
-            let width = bitmap.width;
-            let height = bitmap.height;
-            let mut bmp = Vec::with_capacity(54 + pixels.len() * 4);
-            bmp.extend_from_slice(b"BM");
-            bmp.extend_from_slice(&(54u32 + pixels.len() as u32 * 4).to_le_bytes());
-            bmp.extend_from_slice(&[0u8; 4]);
-            bmp.extend_from_slice(&54u32.to_le_bytes());
-            bmp.extend_from_slice(&40u32.to_le_bytes());
-            bmp.extend_from_slice(&width.to_le_bytes());
-            bmp.extend_from_slice(&(-height).to_le_bytes());
-            bmp.extend_from_slice(&1u16.to_le_bytes());
-            bmp.extend_from_slice(&32u16.to_le_bytes());
-            bmp.extend_from_slice(&[0u8; 24]);
-            for &pixel in pixels {
-                bmp.extend_from_slice(&(0xFF00_0000 | (pixel & 0x00FF_FFFF)).to_le_bytes());
-            }
-            std::fs::write(path, bmp).unwrap();
-        };
-
-        let snapshot_language = std::env::var("CODEX_SETTINGS_SNAPSHOT_LANG")
-            .ok()
-            .and_then(|code| LanguageId::from_code(&code))
-            .unwrap_or(LanguageId::SimplifiedChinese);
-
-        unsafe {
-            {
-                let mut state = lock_state();
-                *state = Some(AppState {
-                    hwnd: SendHwnd::from_hwnd(HWND::default()),
-                    taskbar_hwnd: None,
-                    tray_notify_hwnd: None,
-                    win_event_hook: None,
-                    is_dark: false,
-                    embedded: false,
-                    language_override: Some(snapshot_language),
-                    language: snapshot_language,
-                    appearance: Appearance::default(),
-                    quota_display_mode: QuotaDisplayMode::Remaining,
-                    settings_theme: SettingsTheme::Light,
-                    install_channel: InstallChannel::Portable,
-                    session_percent: 25.0,
-                    session_text: "75% 3h".into(),
-                    weekly_percent: 40.0,
-                    weekly_text: "60% 4d".into(),
-                    codex_session_percent: 25.0,
-                    codex_session_text: "75% 3h".into(),
-                    codex_weekly_percent: 40.0,
-                    codex_weekly_text: "60% 4d".into(),
-                    antigravity_session_percent: 20.0,
-                    antigravity_session_text: "80% 3h".into(),
-                    antigravity_weekly_percent: 30.0,
-                    antigravity_weekly_text: "70% 4d".into(),
-                    show_claude_code: true,
-                    show_codex: true,
-                    show_antigravity: true,
-                    antigravity_quota_group: None,
-                    antigravity_groups: Vec::new(),
-                    show_session_window: true,
-                    show_weekly_window: true,
-                    alert_threshold_percent: 20,
-                    notified_quota_windows: BTreeSet::new(),
-                    notify_on_reset: true,
-                    reset_observations: Default::default(),
-                    mcp_enabled: false,
-                    mcp_port: None,
-                    mcp_unavailable: false,
-                    data: None,
-                    poll_interval_ms: POLL_15_MIN,
-                    adaptive_refresh: true,
-                    monitor: provider_poll::Monitor::new([true, true, true], Instant::now()),
-                    recovery_watch: None,
-                    recovery_debounce: recovery_events::Debounce::default(),
-                    has_poll_result: false,
-                    update_status: UpdateStatus::Idle,
-                    last_update_check_unix: None,
-                    taskbar_index: 0,
-                    monitor_device: None,
-                    tray_offset: 0,
-                    anchor_left: true,
-                    dragging: false,
-                    drag_start_mouse_x: 0,
-                    drag_start_client_x: 0,
-                    drag_start_offset: 0,
-                    widget_visible: true,
-                });
-            }
-
-            let module = GetModuleHandleW(None).unwrap();
-            let instance = HINSTANCE(module.0);
-            let cursor = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
-            let _ = RegisterClassW(&WNDCLASSW {
-                lpfnWndProc: Some(settings_proc),
-                hInstance: instance,
-                lpszClassName: CLASS,
-                hCursor: cursor,
-                hIcon: LoadIconW(instance, PCWSTR(1usize as *const u16)).unwrap_or_default(),
-                ..Default::default()
-            });
-            let _ = RegisterClassW(&WNDCLASSW {
-                lpfnWndProc: Some(content_proc),
-                hInstance: instance,
-                lpszClassName: CONTENT_CLASS,
-                hCursor: cursor,
-                ..Default::default()
-            });
-            let _ = RegisterClassW(&WNDCLASSW {
-                lpfnWndProc: Some(overlay_proc),
-                hInstance: instance,
-                lpszClassName: OVERLAY_CLASS,
-                hCursor: cursor,
-                ..Default::default()
-            });
-            let (outer_w, outer_h) = outer_size(WIDTH, HEIGHT, 96);
-            let hwnd = CreateWindowExW(
-                WINDOW_EX_STYLE(0),
-                CLASS,
-                w!("Codex Usage"),
-                window_style(),
-                -2000,
-                -2000,
-                outer_w,
-                outer_h,
-                HWND::default(),
-                HMENU::default(),
-                instance,
-                None,
-            )
-            .unwrap();
-            let _ = SetWindowPos(
-                hwnd,
-                HWND::default(),
-                0,
-                0,
-                0,
-                0,
-                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
-            );
-            let panel = Panel::new(hwnd, HWND::default());
-            PANEL.with(|s| *s.borrow_mut() = Some(panel));
-            with_panel(|p| p.sync(true));
-
-            // 1. Light General page
-            let light_general = with_panel(|p| p.capture_window()).flatten().unwrap();
-            save_bmp(&dir.join("01-general-light.bmp"), &light_general);
-            let width_general = with_panel(|p| p.content_right - p.content_left).unwrap();
-
-            // 2. Dark General page
-            if let Some(s) = lock_state().as_mut() {
-                s.settings_theme = SettingsTheme::Dark;
-                s.is_dark = true;
-            }
-            with_panel(|p| p.sync(true));
-            let dark_general = with_panel(|p| p.capture_window()).flatten().unwrap();
-            save_bmp(&dir.join("02-general-dark.bmp"), &dark_general);
-
-            // 3. Light Appearance page (scroll bar active, verify identical card width!)
-            if let Some(s) = lock_state().as_mut() {
-                s.settings_theme = SettingsTheme::Light;
-                s.is_dark = false;
-            }
-            with_panel(|p| {
-                p.page = 2;
-                p.sync(true);
-            });
-            let light_appearance = with_panel(|p| p.capture_window()).flatten().unwrap();
-            save_bmp(&dir.join("03-appearance-light.bmp"), &light_appearance);
-            let width_appearance = with_panel(|p| p.content_right - p.content_left).unwrap();
-            assert_eq!(
-                width_general, width_appearance,
-                "card width must not shift between short and scrollable pages"
-            );
-
-            // 4. Mid-transition frame (General -> Appearance at 70ms) + measure compose speed
-            let compose_us = with_panel(|p| {
-                p.page = 0;
-                p.sync(true);
-                let old_img = p.capture_page();
-                p.page = 2;
-                p.sync(true);
-                let new_img = p.capture_page().unwrap();
-                let bounds = new_img.bounds();
-                let composed = Bitmap::new(bounds.right, bounds.bottom).unwrap();
-                let overlay = Overlay::new(p.content, bounds).unwrap();
-                let mut tr = Transition {
-                    overlay,
-                    composed,
-                    kind: TransitionKind::Page {
-                        old_image: old_img,
-                        new_image: new_img,
-                        old_rows: Vec::new(),
-                        background: p.theme.background,
-                        title_bottom: p.px(CONTENT_TOP + TITLE_HEIGHT),
-                        distance: p.px(14),
-                    },
-                    start: Instant::now(),
-                    drawn_elapsed: Duration::ZERO,
-                    trace: None,
-                };
-                let t0 = Instant::now();
-                tr.compose(Duration::from_millis(65));
-                let us = t0.elapsed().as_micros();
-                save_bmp(&dir.join("04-transition-mid.bmp"), &tr.composed);
-                us
-            })
-            .unwrap();
-            eprintln!("page transition compose cost_us={compose_us}");
-
-            let _ = with_panel(|p| {
-                // 5. Fluent dropdown flyout with color swatches (Single color selector)
-                let strings = LanguageId::SimplifiedChinese.strings();
-                let swatch_items: Vec<OptionItem> = SingleColor::ALL
-                    .into_iter()
-                    .enumerate()
-                    .map(|(i, color)| {
-                        let name = match color {
-                            SingleColor::Glacier => strings.color_glacier,
-                            SingleColor::Lilac => strings.color_lilac,
-                            SingleColor::Clay => strings.color_clay,
-                            SingleColor::Rose => strings.color_rose,
-                            SingleColor::Neutral => strings.color_neutral,
-                        };
-                        OptionItem::command(name, IDM_SINGLE_COLOR_FIRST + i as u16)
-                            .with_swatch(color.bar(false))
-                    })
-                    .collect();
-                if let Some(bmp) = dropdown::render_preview_bitmap(
-                    &swatch_items,
-                    0,
-                    Some(2),
-                    p.px(DROPDOWN_WIDTH),
-                    p.theme,
-                    p.fonts,
-                    p.dpi,
-                ) {
-                    save_bmp(&dir.join("05-dropdown-swatch-light.bmp"), &bmp);
+    fn every_page_builds_and_only_sends_commands_the_widget_handles() {
+        let handled: &[u16] = &[
+            IDM_THEME_SYSTEM,
+            IDM_THEME_LIGHT,
+            IDM_THEME_DARK,
+            IDM_LANG_SYSTEM,
+            IDM_START_WITH_WINDOWS,
+            tray_icon::IDM_TOGGLE_WIDGET,
+            IDM_RESET_POSITION,
+            IDM_MODEL_CODEX,
+            IDM_MODEL_CLAUDE_CODE,
+            IDM_MODEL_ANTIGRAVITY,
+            IDM_CLAUDE_DESKTOP_SIGN_IN,
+            IDM_FREQ_30SEC,
+            IDM_FREQ_1MIN,
+            IDM_FREQ_5MIN,
+            IDM_FREQ_15MIN,
+            IDM_FREQ_1HOUR,
+            IDM_FREQ_ADAPTIVE,
+            IDM_SHOW_SESSION_WINDOW,
+            IDM_SHOW_WEEKLY_WINDOW,
+            IDM_USAGE_DISPLAY_MIXED,
+            IDM_USAGE_DISPLAY_REMAINING,
+            IDM_USAGE_DISPLAY_USED,
+            IDM_CREDIT_DISPLAY_ALWAYS,
+            IDM_CREDIT_DISPLAY_WHEN_NEEDED,
+            IDM_CREDIT_DISPLAY_OFF,
+            IDM_CREDIT_POSITION_LEFT,
+            IDM_CREDIT_POSITION_RIGHT,
+            IDM_CREDIT_VALUE_CREDITS,
+            IDM_CREDIT_VALUE_USD,
+            IDM_STATUS_DETAILS,
+            IDM_OPEN_LOG_FILE,
+            IDM_PALETTE_SYSTEM,
+            IDM_PALETTE_DARK,
+            IDM_PALETTE_LIGHT,
+            IDM_BAR_CONTINUOUS,
+            IDM_BAR_SEGMENTED,
+            IDM_BAR_STANDARD,
+            IDM_BAR_SLIM,
+            IDM_FONT_STANDARD,
+            IDM_FONT_LARGE,
+            IDM_PROVIDER_ICONS,
+            IDM_RESET_COUNTDOWN,
+            IDM_RESET_CLOCK,
+            IDM_COLOR_CLAUDE,
+            IDM_COLOR_CODEX,
+            IDM_COLOR_ANTIGRAVITY,
+            IDM_COLORS_DEFAULT,
+            IDM_BAR_COLOR_WINDOWS_ACCENT,
+            IDM_BAR_COLOR_CUSTOM,
+            IDM_PROFILE_SOLID_DARK,
+            IDM_PROFILE_TASKBAR_BLEND,
+            IDM_ALERT_OFF,
+            IDM_ALERT_2,
+            IDM_ALERT_5,
+            IDM_ALERT_10,
+            IDM_ALERT_20,
+            IDM_ALERT_30,
+            IDM_ENABLE_CODEX_MCP,
+            IDM_VERSION_ACTION,
+        ];
+        let languages: Vec<u16> = LanguageId::ALL.map(language_command).to_vec();
+        for language in [LanguageId::Japanese, LanguageId::English] {
+            let mut state = crate::window::persisted_snapshot_tests::test_state();
+            state.language = language;
+            for page in Page::ALL {
+                let rows = rows(page, &state);
+                assert!(!rows.is_empty());
+                for row in &rows {
+                    let items: Vec<&OptionItem> = match row {
+                        Row::Check { item, .. } => vec![item],
+                        Row::Choice { items, .. } | Row::Action { buttons: items, .. } => {
+                            items.iter().collect()
+                        }
+                        _ => Vec::new(),
+                    };
+                    for item in items {
+                        assert!(!item.label.is_empty());
+                        if let Some(Action::Command(id)) = item.action {
+                            assert!(
+                                handled.contains(&id) || languages.contains(&id),
+                                "command {id} ({}) has no handler",
+                                item.label
+                            );
+                        }
+                    }
                 }
-
-                // 6. Appearance page with overlay scrollbar revealed & hovered
-                p.page = 2;
-                p.sync(true);
-                let now = Instant::now();
-                p.scrollbar.opacity = ScalarAnim::settled(1.0, now, SCROLLBAR_FADE_IN);
-                p.scrollbar.expand = ScalarAnim::settled(1.0, now, SCROLLBAR_EXPAND_DURATION);
-                p.scrollbar.hovered = true;
-                if let Some(bmp) = p.capture_window() {
-                    save_bmp(&dir.join("06-appearance-scrollbar-light.bmp"), &bmp);
-                }
-            });
-
-            let _ = DestroyWindow(hwnd);
-            *lock_state() = None;
+            }
         }
     }
 
