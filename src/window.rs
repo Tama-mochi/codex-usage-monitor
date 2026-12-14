@@ -4871,7 +4871,7 @@ fn enabled_providers(state: &AppState) -> [bool; provider_schedule::PROVIDERS] {
 /// Start every provider the trigger allows, each on its own worker thread, so
 /// a slow or failing provider can neither block nor delay the others.
 fn spawn_poll(send_hwnd: SendHwnd, trigger: PollTrigger) {
-    let started = {
+    let (started, base_interval) = {
         let mut guard = lock_state();
         let Some(state) = guard.as_mut() else {
             return;
@@ -4902,7 +4902,10 @@ fn spawn_poll(send_hwnd: SendHwnd, trigger: PollTrigger) {
             }
         }
         let generation = state.provider_generation;
-        started.map(|start| start.then_some(generation))
+        (
+            started.map(|start| start.then_some(generation)),
+            effective_poll_interval_ms(state),
+        )
     };
 
     for (id, generation) in started.into_iter().enumerate() {
@@ -4913,7 +4916,8 @@ fn spawn_poll(send_hwnd: SendHwnd, trigger: PollTrigger) {
             if id == CODEX {
                 maybe_refresh_codex_auth();
             }
-            let result = poller::poll_provider(id);
+            let interval_ms = provider_schedule::provider_interval_ms(id, base_interval);
+            let result = poller::poll_provider(id, Duration::from_millis(u64::from(interval_ms)));
             apply_provider_poll(send_hwnd.to_hwnd(), id, generation, result);
             // The UI thread owns TIMER_POLL; ask it to re-arm.
             unsafe {

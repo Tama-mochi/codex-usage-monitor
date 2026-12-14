@@ -18,7 +18,9 @@ routes in order and keeps the last value, marked stale, when all of them fail.
 | | – | (recovery) | `account/read {refreshToken:true}` on the app-server after repeated auth failures. |
 | Antigravity | 1 | `antigravity_statusline` | Reads the snapshot written by the official Antigravity CLI statusLine command. No request. |
 
-Local readings younger than 3 minutes answer without any request. Older ones
+Local readings younger than 3 minutes answer without any request. During
+scheduled monitoring, Codex session readings must also be younger than the
+current polling interval so they stay fresh until the next poll. Older ones
 are kept as the stale fallback while live routes are tried.
 
 ## Off by default (owner opt-in)

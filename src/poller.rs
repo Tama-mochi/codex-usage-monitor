@@ -336,7 +336,7 @@ extern "system" {
 
 /// Request one provider. Runs on that provider's own worker thread so a slow
 /// or failing provider never blocks the others.
-pub fn poll_provider(id: usize) -> ProviderPoll {
+pub fn poll_provider(id: usize, interval: Duration) -> ProviderPoll {
     let started = std::time::Instant::now();
     diagnose::log(format!(
         "provider request started provider={}",
@@ -347,7 +347,7 @@ pub fn poll_provider(id: usize) -> ProviderPoll {
     CLAUDE_OBSERVATION.with(|cell| cell.take());
     let result = match id {
         0 => poll_claude_code(),
-        1 => poll_codex(),
+        1 => poll_codex(interval),
         _ => poll_antigravity(),
     };
     let retry_after_ms = RETRY_AFTER_HINT.with(|cell| cell.take());
@@ -797,7 +797,7 @@ pub fn probe_claude_sign_in(request: ProbeRequest) -> String {
         ));
     }
     if request == ProbeRequest::NormalPoll {
-        let poll = poll_provider(0);
+        let poll = poll_provider(0, LOCAL_FRESH);
         lines.push(format!(
             "usage_poll error={} source={} session_used={} weekly_used={}",
             poll.error.map(PollError::category).unwrap_or("none"),
@@ -837,7 +837,7 @@ pub fn probe_routes() -> String {
     let now = SystemTime::now();
     let mut lines = Vec::new();
     for id in 0..3 {
-        let poll = poll_provider(id);
+        let poll = poll_provider(id, LOCAL_FRESH);
         let pct = |s: &UsageSection| {
             if s.available {
                 format!("{:.0}%", s.percentage)
@@ -1267,7 +1267,7 @@ fn fetch_claude_passively(
 ///    and renews its own sign-in.
 /// 3. The opt-in direct usage endpoint with `auth.json`'s token.
 /// 4. Otherwise the newest session-log reading as stale data.
-fn poll_codex() -> Result<UsageData, PollError> {
+fn poll_codex(interval: Duration) -> Result<UsageData, PollError> {
     use crate::route_policy::{self, Route};
     let now = SystemTime::now();
     let mut locals = Vec::new();
@@ -1276,7 +1276,9 @@ fn poll_codex() -> Result<UsageData, PollError> {
             locals.push((data, at, DataSource::CodexSessionLog));
         }
     }
-    if let Some(data) = serve_local(locals, now, LOCAL_FRESH) {
+    // Leave one full polling interval before the UI's two-interval stale
+    // threshold. Keep older readings as fallback if the live request fails.
+    if let Some(data) = serve_local(locals, now, LOCAL_FRESH.min(interval)) {
         route_policy::record_success(Route::CodexSessionLog);
         return Ok(data);
     }
